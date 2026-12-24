@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from check_pe import verify_pe
 
-VERSION = "7.3.0"
+VERSION = "7.4.0"
 ROOT = Path(__file__).resolve().parent
 DOCS = (
     "START_HERE.txt", "README.txt", "README_Client.txt", "README_Server.txt",

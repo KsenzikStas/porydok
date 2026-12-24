@@ -125,3 +125,47 @@ assert.equal(themeAttr, 'light');
 assert.equal(persistedTheme, 'dark');
 assert.equal(button.innerHTML, '[moon]<span>Тёмная тема</span>');
 console.log('Theme no-render, labels and cross-tab persistence DOM-double checks passed');
+
+// Use the actual browser functions with fixtures, no network or user data.
+const app = source.split('APP_JS = r"""')[1].split('"""')[0];
+const expose = app.replace('  initSession();', '  globalThis.ui = {state,renderTasks,computeStats,getFilteredTasks,runWorkflowAction,applySsePayload};');
+const fakeStorage = { getItem() { return null; }, removeItem() {} };
+let answer;
+const response = new Promise((resolve) => { answer = resolve; });
+const ctx = {
+  localStorage: fakeStorage, sessionStorage: fakeStorage,
+  document: {body:{dataset:{}},addEventListener(){},getElementById(){return null;}},
+  window: { addEventListener(){} }, fetch: () => response, console,
+};
+vm.runInNewContext(expose, ctx);
+const ui = ctx.ui;
+const view = ui.state;
+view.user = {id: 4, role: 'admin'};
+view.tasks = [{id:'a'}, {id:'b',in_progress:true}, {id:'c',returned:true}, {id:'d',review:true}, {id:'e',done:true}];
+view.archivedTasks = [{id:'f',archived:true}, {id:'g',archived:true,done:true}];
+for (const scope of ['all','archived']) {
+  view.filterScope = scope;
+  for (const key of ['all','open','in_progress','review','returned','done','overdue','unread']) {
+    view.filterStatus = key;
+    const count = Number(ui.renderTasks().match(/class="pill active"[\s\S]*?tabular">(\d+)/)[1]);
+    assert.equal(count,ui.getFilteredTasks().length,scope+' '+key);
+    if (key === 'in_progress') assert.equal(count,scope === 'all' ? 1 : 0);
+  }
+}
+Object.assign(view,{filterScope:'all',filterStatus:'all',taskView:'table'});
+view.tasks = Array.from({length:5000},(_,i)=>({id:String(i),title:'Title '+i}));
+assert.equal((ui.renderTasks().match(/<tr class="clickable"/g)||[]).length,100);
+view.taskPage = 49;
+assert.ok(ui.renderTasks().includes('Title 4999'));
+view.search = 'Title 4900';
+assert.equal(ui.getFilteredTasks().length,1);
+assert.ok(ui.renderTasks().includes('Title 4900'));
+assert.equal(view.taskPage,0);
+view.modal = {type:'edit_task'};
+const action = ui.runWorkflowAction('0','start');
+ui.applySsePayload({tasks:[{id:'0',review:true}]});
+answer({ok:true,status:200,headers:{get:()=> 'application/json'},json:async()=>({id:'0',in_progress:true,review:false})});
+action.then(()=> {
+  assert.equal(view.tasks[0].review,true);
+  console.log('Task counts, pagination and delayed PATCH checks passed');
+}).catch(error=>{console.error(error); process.exitCode = 1;});

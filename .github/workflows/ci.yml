@@ -95,10 +95,10 @@ jobs:
       - name: Upload Windows pilot ZIP and SHA-256
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT
+          name: Poryadok-7.4.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT
           path: |
-            dist/release/Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip
-            dist/release/Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip.sha256
+            dist/release/Poryadok-7.4.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip
+            dist/release/Poryadok-7.4.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip.sha256
           if-no-files-found: error
           retention-days: 30
           compression-level: 0

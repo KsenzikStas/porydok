@@ -103,6 +103,7 @@ APP_JS = r"""(() => {
     onlineCount: Number(document.body.dataset.online || 0),
     page: 'dashboard', // dashboard | tasks | calendar | import | reports | admin
     taskView: localStorage.getItem('tw_view') || 'table', // table | cards
+    taskPage: 0, pageKey: '',
     filterStatus: 'all', // all | open | in_progress | review | returned | overdue | done | unbound
     filterScope: 'all', // all | mine | personal | archived
     filterAssignee: '',
@@ -286,10 +287,22 @@ APP_JS = r"""(() => {
     state.commentCooldownTimer = setInterval(syncCommentCooldownBtn, 250);
   }
 
+  function replaceLocalTask(original, changes) {
+    for (const key of ['tasks', 'archivedTasks']) {
+      const index = state[key].indexOf(original);
+      if (index < 0) continue;
+      const next = state[key].slice();
+      next[index] = { ...original, ...changes };
+      state[key] = next;
+      return next[index];
+    }
+    return null;
+  }
+
   function markTaskRead(taskId) {
     const t = findTaskById(taskId);
     if (!t || !(Number(t.unread_count || 0) > 0)) return;
-    t.unread_count = 0;
+    replaceLocalTask(t, { unread_count: 0 });
     api(`/api/tasks/${encodeURIComponent(taskId)}/read`, { method: 'POST' }).catch(() => {});
   }
 
@@ -431,6 +444,14 @@ APP_JS = r"""(() => {
 
   function clearSession() {
     closeSSE();
+    clearTimeout(searchTimer);
+    state.page = 'dashboard';
+    state.search = state.userSearch = state.filterAssignee = '';
+    state.filterScope = state.filterStatus = 'all';
+    state.taskPage = 0;
+    state.sidebarOpen = false;
+    state.taskHistory = [];
+    state.importFile = state.importPreview = state.importResult = null;
     state.user = null;
     state.tasks = [];
     state.archivedTasks = [];
@@ -466,11 +487,14 @@ APP_JS = r"""(() => {
     };
     es.onmessage = (ev) => {
       try {
+        if (state.sseSource !== es) return;
         const payload = JSON.parse(ev.data);
+        const previous = snapshot;
         snapshot = reconstructSseTasks(snapshot, payload);
-        // Keep a connection-local authoritative base; UI edits may mutate state.tasks.
-        const tasks = typeof structuredClone === 'function' ? structuredClone(snapshot) : JSON.parse(JSON.stringify(snapshot));
-        applySsePayload(Object.assign({}, payload, { type: 'sync', tasks }));
+        // UI writes use copy-on-write. An unchanged delta need not scan the view.
+        const unchanged = payload.type === 'delta' && !payload.changed.length &&
+          !payload.removed.length && !payload.order && state.tasks === previous;
+        applySsePayload({ ...payload, tasks: snapshot }, unchanged);
       } catch (_) {
         es.close();
         state.sseConnected = false;
@@ -508,12 +532,14 @@ APP_JS = r"""(() => {
     return order.map(id => tasks.get(id));
   }
 
-  function applySsePayload(payload) {
+  function applySsePayload(payload, unchanged = false) {
     if (!payload || !Array.isArray(payload.tasks)) return;
     if (payload.user && state.user && payload.user.id !== state.user.id) { location.reload(); return; }
     // Broadcasts can carry an unchanged view for this user. Do not disturb live controls.
     const needsRender = state.loading || Boolean(state.error) ||
-      JSON.stringify(state.tasks) !== JSON.stringify(payload.tasks);
+      (!unchanged && (state.tasks.length !== payload.tasks.length ||
+        payload.tasks.some((task, i) => task !== state.tasks[i] &&
+          (payload.type === 'delta' || JSON.stringify(task) !== JSON.stringify(state.tasks[i])))));
     state.tasks = payload.tasks;
     state.loading = false;
     state.error = '';
@@ -547,6 +573,7 @@ APP_JS = r"""(() => {
     const tableScroll = table ? table.scrollLeft : 0;
 
     state.drawerJustOpened = false;
+    if (state.page === 'tasks' && !state.selectedTaskId && patchTaskList()) return;
     render();
     for (const [id, value] of drafts) {
       const el = document.getElementById(id);
@@ -643,7 +670,7 @@ APP_JS = r"""(() => {
   // =========================================================================
   function computeStats(tasks) {
     let total = tasks.length;
-    let inProgress = 0;
+    let open = 0, inProgress = 0;
     let review = 0;
     let overdue = 0;
     let done = 0;
@@ -663,12 +690,13 @@ APP_JS = r"""(() => {
         if (isOverdue(t)) overdue++;
         if (t.review) review++;
         else if (t.returned) returned++;
-        else inProgress++;
+        else if (t.in_progress) inProgress++;
+        else open++;
       }
       if (t.needs_binding && !t.done) unbound++;
     }
     const pct = total ? Math.round((done / total) * 100) : 0;
-    return { total, inProgress, review, overdue, done, returned, unbound, unreadMsgs, unreadTasks, pct };
+    return { total, open, inProgress, review, overdue, done, returned, unbound, unreadMsgs, unreadTasks, pct };
   }
 
   async function loadArchivedTasks() {
@@ -686,24 +714,13 @@ APP_JS = r"""(() => {
     }
   }
 
-  function getFilteredTasks() {
+  function scopedTasks() {
     const q = state.search.trim().toLowerCase();
     const source = state.filterScope === 'archived' ? state.archivedTasks : state.tasks;
-    let list = source.filter((t) => {
+    return source.filter((t) => {
       if (state.filterScope === 'mine' && !t.is_mine) return false;
       if (state.filterScope === 'personal' && !t.is_personal) return false;
       if (state.filterAssignee && String(t.assignee_id || '') !== state.filterAssignee) return false;
-
-      if (state.filterScope !== 'archived') {
-        if (state.filterStatus === 'open' && (t.done || t.review || t.in_progress || t.returned)) return false;
-        if (state.filterStatus === 'in_progress' && (t.done || t.review)) return false;
-        if (state.filterStatus === 'review' && (t.done || !t.review)) return false;
-        if (state.filterStatus === 'returned' && (t.done || !t.returned)) return false;
-        if (state.filterStatus === 'overdue' && !isOverdue(t)) return false;
-        if (state.filterStatus === 'done' && !t.done) return false;
-        if (state.filterStatus === 'unread' && !(Number(t.unread_count || 0) > 0)) return false;
-        if (state.filterStatus === 'unbound' && (!t.needs_binding || t.done)) return false;
-      }
 
       if (q) {
         const hay = `${t.title} ${t.assignee} ${(t.coassignees || []).join(' ')} ${t.project} ${t.tag} ${t.created_by}`.toLowerCase();
@@ -711,7 +728,18 @@ APP_JS = r"""(() => {
       }
       return true;
     });
+  }
 
+  function getFilteredTasks(scoped = scopedTasks()) {
+    const list = scoped.filter((t) => {
+      switch (state.filterStatus) {
+        case 'all': return true;
+        case 'overdue': return isOverdue(t);
+        case 'unread': return Number(t.unread_count || 0) > 0;
+        case 'unbound': return t.needs_binding && !t.done;
+        default: return taskStatusInfo(t).key === state.filterStatus;
+      }
+    });
     list.sort((a, b) => {
       if (state.sortBy === 'date_asc') return (a.date || '9999').localeCompare(b.date || '9999');
       if (state.sortBy === 'date_desc') return (b.date || '').localeCompare(a.date || '');
@@ -771,16 +799,19 @@ APP_JS = r"""(() => {
 
   async function runWorkflowAction(taskId, action, reason = '', newDate = '', completionRef = undefined) {
     try {
+      const actor = state.user;
+      const original = findTaskById(taskId);
       const body = { action };
       if (reason) body.reason = reason;
       if (newDate) body.new_date = newDate;
       if (completionRef !== undefined) body.completion_ref = completionRef;
       const updated = await api(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'PATCH', json: body });
-      if (action === 'restore') {
+      if (state.user !== actor) return;
+      if (action === 'restore' && original && state.archivedTasks.includes(original)) {
         state.archivedTasks = state.archivedTasks.filter((t) => t.id !== updated.id);
         if (!state.tasks.some((t) => t.id === updated.id)) state.tasks = [updated, ...state.tasks];
       } else {
-        state.tasks = state.tasks.map((t) => (t.id === updated.id ? Object.assign({}, t, updated) : t));
+        if (original && original.id === updated.id) replaceLocalTask(original, updated);
       }
       const labels = {
         start: 'Поручение взято в работу',
@@ -820,7 +851,7 @@ APP_JS = r"""(() => {
       const task = findTaskById(taskId);
       if (task) {
         const list = task.attachments || [];
-        if (!list.some((a) => a.id === att.id)) task.attachments = list.concat([att]);
+        if (!list.some((a) => a.id === att.id)) replaceLocalTask(task, { attachments: list.concat([att]) });
       }
       toast(`Файл прикреплён: ${att.original_name}`, 'success');
     } catch (err) {
@@ -836,7 +867,7 @@ APP_JS = r"""(() => {
       await api(`/api/attachments/${encodeURIComponent(attId)}`, { method: 'DELETE' });
       const task = findTaskById(taskId);
       if (task) {
-        task.attachments = (task.attachments || []).filter((a) => a.id !== attId);
+        replaceLocalTask(task, { attachments: (task.attachments || []).filter((a) => a.id !== attId) });
       }
       toast('Вложение удалено', 'success');
       render();
@@ -949,11 +980,11 @@ APP_JS = r"""(() => {
     syncCommentCooldownBtn();
     try {
       const msg = await api(`/api/tasks/${encodeURIComponent(taskId)}/questions`, { method: 'POST', json: { text } });
-      const task = state.tasks.find((t) => t.id === taskId);
+      let task = state.tasks.find((t) => t.id === taskId);
       if (task) {
         const qs = task.questions || [];
         if (!qs.some((m) => m.id === msg.id)) {
-          task.questions = qs.concat([msg]);
+          task = replaceLocalTask(task, { questions: qs.concat([msg]) });
         }
       }
       const currentInput = state.selectedTaskId === taskId ? document.getElementById('commentInput') : null;
@@ -1009,8 +1040,9 @@ APP_JS = r"""(() => {
     btn.disabled = true;
     try {
       if (isEdit) {
+        const original = findTaskById(state.modal.task.id);
         const updated = await api(`/api/tasks/${encodeURIComponent(state.modal.task.id)}`, { method: 'PATCH', json: payload });
-        state.tasks = state.tasks.map((t) => (t.id === updated.id ? Object.assign({}, t, updated) : t));
+        if (original && original.id === updated.id) replaceLocalTask(original, updated);
         toast('Поручение обновлено', 'success');
       } else {
         const created = await api('/api/tasks', { method: 'POST', json: payload });
@@ -1383,7 +1415,7 @@ APP_JS = r"""(() => {
                       const execName = (t.assignee || 'Не назначен') + co;
                       const refVal = (t.completion_ref || '').trim();
                       return `
-                        <tr class="clickable-row" data-open-task="${esc(t.id)}">
+                        <tr class="clickable" data-open-task="${esc(t.id)}">
                           <td class="tabular" style="white-space:nowrap;">${formatDate(t.date)}</td>
                           <td><span style="font-weight:550;">${esc(t.title)}</span></td>
                           <td>${esc(execName)}</td>
@@ -1556,10 +1588,28 @@ APP_JS = r"""(() => {
   // Rendering: Tasks View (Table + Cards)
   // =========================================================================
   function renderTasks() {
-    const s = computeStats(state.tasks);
-    const list = getFilteredTasks();
+    const scoped = scopedTasks();
+    const s = computeStats(scoped);
+    const results = getFilteredTasks(scoped);
+    const pageKey = JSON.stringify([state.filterStatus, state.filterScope, state.filterAssignee, state.search, state.sortBy]);
+    if (pageKey !== state.pageKey) {
+      state.pageKey = pageKey;
+      state.taskPage = 0;
+    }
+    const size = 100;
+    const pages = Math.ceil(results.length / size);
+    state.taskPage = Math.max(0, Math.min(state.taskPage, pages - 1));
+    const offset = size * state.taskPage;
+    const list = results.slice(offset, offset + size);
+    const pager = pages <= 1 ? '' : `
+      <nav class="task-pager" aria-label="Страницы поручений">
+        <span class="tabular" aria-live="polite">${offset+1}–${offset+list.length} из ${results.length}</span>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="previous-page" ${state.taskPage === 0 ? 'disabled' : ''}>Назад</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="next-page" ${state.taskPage+1 === pages ? 'disabled' : ''}>Далее</button>
+      </nav>`;
     const pills = [
       { id: 'all', label: 'Все', cnt: s.total },
+      { id: 'open', label: 'Новые', cnt: s.open },
       { id: 'in_progress', label: 'В работе', cnt: s.inProgress },
       { id: 'review', label: 'На проверке', cnt: s.review },
       { id: 'returned', label: 'На доработке', cnt: s.returned },
@@ -1567,7 +1617,7 @@ APP_JS = r"""(() => {
       { id: 'unread', label: 'Непрочитанные', cnt: s.unreadTasks },
       { id: 'done', label: 'Завершено', cnt: s.done },
     ];
-    if (s.unbound > 0 && isManager()) pills.push({ id: 'unbound', label: 'Без привязки', cnt: s.unbound });
+    if ((s.unbound > 0 || state.filterStatus === 'unbound') && isManager()) pills.push({ id: 'unbound', label: 'Без привязки', cnt: s.unbound });
 
     return `
       <div class="toolbar">
@@ -1608,6 +1658,7 @@ APP_JS = r"""(() => {
         </div>
       </div>
 
+      ${!state.loading && !state.error ? pager : ''}
       ${state.loading ? renderSkeleton() : state.error ? renderErrorState() : list.length === 0 ? `
         <div class="card">
           <div class="empty-state">
@@ -1622,6 +1673,39 @@ APP_JS = r"""(() => {
         </div>
       ` : state.taskView === 'cards' ? renderTaskCards(list) : renderTaskTable(list)}
     `;
+  }
+
+  // Keep the search box, filters and unchanged rows mounted during live updates.
+  // Structural changes (empty state, page count, added filters) use normal render.
+  function patchTaskList() {
+    const main = document.getElementById('mainContent');
+    if (!main) return false;
+    const template = document.createElement('template');
+    template.innerHTML = renderTasks();
+    const next = template.content;
+    const selector = 'tr[data-open-task], article[data-open-task]';
+    const rows = main.querySelectorAll(selector);
+    const fresh = next.querySelectorAll(selector);
+    if (!rows.length || rows.length !== fresh.length ||
+        Array.from(rows).some((row, i) => row.dataset.openTask !== fresh[i].dataset.openTask)) return false;
+    const fields = '.filter-pills, .task-pager';
+    const current = main.querySelectorAll(fields);
+    const updates = next.querySelectorAll(fields);
+    if (!current.length || current.length !== updates.length) return false;
+    const stats = computeStats(state.tasks);
+    const nav = document.querySelector('.sidebar-nav [data-nav="tasks"]');
+    const badge = nav.querySelector('.nav-count');
+    const count = stats.unreadMsgs || (stats.total - stats.done);
+    if (Boolean(count) !== Boolean(badge) ||
+        (badge && badge.classList.contains('unread') !== Boolean(stats.unreadMsgs))) return false;
+    const changes = [...Array.from(rows, (el,i) => [el, fresh[i]]),
+                     ...Array.from(current, (el,i) => [el, updates[i]])]
+      .filter(([a,b]) => !a.isEqualNode(b));
+    if (changes.some(([a]) => a.contains(document.activeElement))) return false;
+    for (const [a,b] of changes) a.replaceWith(b);
+    if (badge) badge.textContent = String(count);
+    document.querySelector('.topbar-subtitle').textContent = 'Всего доступно: ' + stats.total;
+    return true;
   }
 
   function renderTaskTable(list) {
@@ -2653,7 +2737,7 @@ APP_JS = r"""(() => {
 
     const navItems = [
       { id: 'dashboard', label: 'Обзор', icon: I.dashboard },
-      { id: 'tasks', label: 'Поручения', icon: I.tasks, count: s.inProgress + s.review + s.returned, unread: s.unreadMsgs },
+      { id: 'tasks', label: 'Поручения', icon: I.tasks, count: s.total - s.done, unread: s.unreadMsgs },
       { id: 'calendar', label: 'Календарь', icon: I.calendar },
     ];
     const adminNav = [];
@@ -2786,6 +2870,7 @@ APP_JS = r"""(() => {
     }
   }
 
+  let searchTimer;
   function bindEvents() {
     const loginForm = document.getElementById('loginForm');
     if (loginForm) {
@@ -2806,8 +2891,12 @@ APP_JS = r"""(() => {
     if (globalSearch) {
       globalSearch.addEventListener('input', (e) => {
         state.search = e.target.value;
-        if (state.page !== 'tasks') state.page = 'tasks';
-        render();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+          if (!state.user || !globalSearch.isConnected) return;
+          state.page = 'tasks';
+          render();
+        }, 170);
       });
     }
 
@@ -3100,6 +3189,8 @@ APP_JS = r"""(() => {
     }
 
     if (target.dataset.jumpStatus) {
+      state.search = state.filterAssignee = '';
+      state.filterScope = 'all';
       state.filterStatus = target.dataset.jumpStatus;
       state.page = 'tasks';
       render();
@@ -3194,6 +3285,11 @@ APP_JS = r"""(() => {
     const act = target.dataset.action;
     if (act === 'toggle-theme') toggleTheme();
     else if (act === 'logout') handleLogout();
+    else if (act === 'previous-page' || act === 'next-page') {
+      state.taskPage += act === 'next-page' ? 1 : -1;
+      render();
+      window.scrollTo(0, 0);
+    }
     else if (act === 'refresh') refreshData();
     else if (act === 'open-sidebar') { state.sidebarOpen = true; render(); }
     else if (act === 'close-sidebar') { state.sidebarOpen = false; render(); }
@@ -3316,7 +3412,12 @@ APP_JS = r"""(() => {
 
   // Global keyboard shortcuts (Ctrl+K search, Escape closes modals/drawers)
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-cal-date]')) {
+      e.preventDefault();
+      const date = e.target.dataset.calDate;
+      e.target.click();
+      document.querySelector('[data-cal-date="' + date + '"]')?.focus({ preventScroll: true });
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       const el = document.getElementById('globalSearch');
       if (el) { el.focus(); el.select(); }
