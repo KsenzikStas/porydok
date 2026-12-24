@@ -6,8 +6,8 @@ cd /d "%~dp0"
 if "%PYTHON_EXE%"=="" set "PYTHON_EXE=python"
 
 echo ==============================================================
-echo   АВТОНОМНАЯ сборка PoryadokServer.exe и PoryadokClient.exe v7.2.0
-echo   Поддержка ОС: Windows 7 SP1 / 10 / 11 / Server 2019
+echo   АВТОНОМНАЯ сборка PoryadokServer.exe и PoryadokClient.exe v7.3.0 (НЕПОДПИСАННЫЙ ПИЛОТ)
+echo   Целевые ОС: Windows 7 SP1 / 10 / 11 / Server 2019 (проверка обязательна)
 echo ==============================================================
 echo.
 

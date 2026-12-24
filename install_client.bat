@@ -96,6 +96,12 @@ if exist "%SRC_DIR%widget.ico" (
 if exist "%SRC_DIR%uninstall_client.bat" (
     copy /y "%SRC_DIR%uninstall_client.bat" "%INSTALL_DIR%\uninstall_client.bat" >nul
 )
+if exist "%SRC_DIR%start_client.bat" (
+    copy /y "%SRC_DIR%start_client.bat" "%INSTALL_DIR%\start_client.bat" >nul
+)
+if exist "%SRC_DIR%widget_config.example.json" (
+    if not exist "%INSTALL_DIR%\widget_config.example.json" copy /y "%SRC_DIR%widget_config.example.json" "%INSTALL_DIR%\widget_config.example.json" >nul
+)
 rem Never copy a real config/session token from the distribution.
 rem Existing destination configuration is left unchanged.
 

@@ -88,3 +88,17 @@ jobs:
         run: build_exe_offline.bat
       - name: Verify executable PE architecture
         run: python check_pe.py dist/${{ matrix.architecture }} ${{ matrix.architecture }}
+      - name: Smoke real frozen server and client
+        run: python -B smoke_release.py dist/${{ matrix.architecture }} ${{ matrix.architecture }}
+      - name: Package verified unsigned Windows pilot
+        run: python -B package_release.py --arch ${{ matrix.architecture }}
+      - name: Upload Windows pilot ZIP and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT
+          path: |
+            dist/release/Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip
+            dist/release/Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

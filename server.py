@@ -2023,12 +2023,22 @@ def run_server() -> None:
         print(f"  [ПЕРВЫЙ ЗАПУСК] Логин: admin / одноразовый показ начального пароля: {generated_pwd}", flush=True)
         print("  Смените начальный пароль после входа. Не сохраняйте вывод консоли в общедоступный журнал.")
     print("==============================================")
+    # Windows console process groups support Ctrl+Break for a graceful shutdown.
+    # This leaves Ctrl+C's normal KeyboardInterrupt behaviour unchanged.
+    import signal
+    old_break_handler = None
+    if sys.platform == "win32" and hasattr(signal, "SIGBREAK"):
+        def on_break(_signum, _frame):
+            raise KeyboardInterrupt
+        old_break_handler = signal.signal(signal.SIGBREAK, on_break)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\nСервер остановлен.")
     finally:
         httpd.server_close()
+        if old_break_handler is not None:
+            signal.signal(signal.SIGBREAK, old_break_handler)
 
 
 if __name__ == "__main__":

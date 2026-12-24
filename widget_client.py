@@ -69,7 +69,7 @@ def _open_request(req: Request, timeout: int):
 
 APP_NAME = "Порядок"
 APP_USER_MODEL_ID = "Poryadok.DesktopClient"
-CLIENT_VERSION = "7.2.0"
+CLIENT_VERSION = "7.3.0"
 
 
 def _client_arch() -> str:

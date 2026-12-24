@@ -2110,7 +2110,7 @@ APP_JS = r"""(() => {
                     </div>
                     <div class="field">
                       <label class="field-label" for="updVersion">Версия клиента *</label>
-                      <input id="updVersion" name="version" type="text" class="input" required placeholder="Например: 7.2.0" value="${esc(upd.version || '7.2.0')}">
+                      <input id="updVersion" name="version" type="text" class="input" required placeholder="Например: 7.3.1" value="${esc(upd.version || '7.3.1')}">
                     </div>
                   </div>
                   <div class="field-row" style="align-items:flex-end;">

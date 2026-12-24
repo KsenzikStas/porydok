@@ -88,6 +88,12 @@ if exist "%SRC_DIR%widget.ico" (
 if exist "%SRC_DIR%uninstall_server.bat" (
     copy /y "%SRC_DIR%uninstall_server.bat" "%INSTALL_DIR%\uninstall_server.bat" >nul
 )
+if exist "%SRC_DIR%start_server.bat" (
+    copy /y "%SRC_DIR%start_server.bat" "%INSTALL_DIR%\start_server.bat" >nul
+)
+if exist "%SRC_DIR%server_config.example.json" (
+    if not exist "%INSTALL_DIR%\server_config.example.json" copy /y "%SRC_DIR%server_config.example.json" "%INSTALL_DIR%\server_config.example.json" >nul
+)
 rem Never import a live server configuration from the distribution.
 rem Existing destination configuration is left unchanged.
 
