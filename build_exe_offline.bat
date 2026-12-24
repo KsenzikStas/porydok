@@ -6,8 +6,8 @@ cd /d "%~dp0"
 if "%PYTHON_EXE%"=="" set "PYTHON_EXE=python"
 
 echo ==============================================================
-echo   АВТОНОМНАЯ сборка PoryadokServer.exe и PoryadokClient.exe v7.2.0
-echo   Поддержка ОС: Windows 7 SP1 / 10 / 11 / Server 2019
+echo   АВТОНОМНАЯ сборка PoryadokServer.exe и PoryadokClient.exe v7.3.0 (НЕПОДПИСАННЫЙ ПИЛОТ)
+echo   Целевые ОС: Windows 7 SP1 / 10 / 11 / Server 2019 (проверка обязательна)
 echo ==============================================================
 echo.
 
@@ -22,48 +22,41 @@ if not exist "storage.py" (
     exit /b 1
 )
 
-set "PYINFO_TMP=%TEMP%\poryadok_pyinfo_%RANDOM%.txt"
-"%PYTHON_EXE%" -c "import sys,struct; a='x64' if struct.calcsize('P')*8==64 else 'x86'; v='.'.join(map(str,sys.version_info[:3])); w='OK' if sys.version_info[:2]<=(3,8) else 'NO_WIN7'; print(a+'|'+v+'|'+w)" > "%PYINFO_TMP%" 2>nul
+rem Одинаковая версия CPython для проверяемых x86/x64 релизов.
+"%PYTHON_EXE%" -c "import sys; sys.exit(0 if sys.platform == 'win32' and sys.version_info[:3] == (3,8,10) else 1)"
 if errorlevel 1 (
-    del /f /q "%PYINFO_TMP%" >nul 2>nul
-    echo [ОШИБКА] Не удалось запустить интерпретатор Python: %PYTHON_EXE%
+    echo [ОШИБКА] Требуется Windows Python 3.8.10 нужной разрядности.
     if not defined NO_PAUSE pause
     exit /b 1
 )
-for /f "usebackq tokens=1-3 delims=|" %%A in ("%PYINFO_TMP%") do (
-    set "ARCH=%%A"
-    set "PYVER=%%B"
-    set "WIN7_OK=%%C"
+set "ARCH="
+set "ARCH_TMP=%TEMP%\poryadok_arch_%RANDOM%.txt"
+"%PYTHON_EXE%" -c "import struct; print('x64' if struct.calcsize('P') == 8 else 'x86')" > "%ARCH_TMP%"
+if errorlevel 1 (
+    del /f /q "%ARCH_TMP%" >nul 2>nul
+    exit /b 1
 )
-del /f /q "%PYINFO_TMP%" >nul 2>nul
-
+set /p "ARCH="<"%ARCH_TMP%"
+del /f /q "%ARCH_TMP%" >nul 2>nul
+if not "%ARCH%"=="x64" if not "%ARCH%"=="x86" exit /b 1
+set "PYVER=3.8.10"
 echo Используется Python: %PYVER% (%ARCH%)
-if "%WIN7_OK%"=="NO_WIN7" (
-    echo [ВНИМАНИЕ] Python %PYVER% не поддерживается на Windows 7!
-    echo            Для совместимости с Windows 7/10/11/Server 2019 собирайте на Python 3.7 или 3.8.
-    echo            Задайте PYTHON_EXE=путь\к\python38\python.exe перед запуском.
-    echo.
+if not exist "offline_wheels" (
+    echo [ОШИБКА] Нет offline_wheels. Выполните prepare_pyinstaller_wheels.bat на подготовительном ПК.
+    if not defined NO_PAUSE pause
+    exit /b 1
 )
 
-"%PYTHON_EXE%" -m PyInstaller --version >nul 2>nul
-if not errorlevel 1 goto :build
+rem Изолированный, очищенный venv исключает случайные системные зависимости.
+"%PYTHON_EXE%" -m venv --clear ".venv-build-%ARCH%"
+if errorlevel 1 exit /b 1
+set "PYTHON_EXE=%CD%\.venv-build-%ARCH%\Scripts\python.exe"
+echo [1/3] Проверка и установка фиксированных wheel без интернета...
+"%PYTHON_EXE%" -m pip --isolated install --no-index --only-binary=:all: --find-links=offline_wheels --require-hashes --force-reinstall -r requirements-build.txt
+if errorlevel 1 exit /b 1
+"%PYTHON_EXE%" -m pip check
+if errorlevel 1 exit /b 1
 
-if exist "offline_wheels" (
-    echo [1/3] Установка PyInstaller из offline_wheels\ без интернета...
-    "%PYTHON_EXE%" -m pip install --no-index --find-links=offline_wheels pyinstaller
-    if errorlevel 1 (
-        echo [ОШИБКА] Не удалось установить PyInstaller из offline_wheels\.
-        if not defined NO_PAUSE pause
-        exit /b 1
-    )
-    goto :build
-)
-
-echo [ОШИБКА] PyInstaller не установлен и папка offline_wheels\ не найдена.
-if not defined NO_PAUSE pause
-exit /b 1
-
-:build
 set "OUT_DIR=dist\%ARCH%"
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
 
@@ -102,6 +95,9 @@ if errorlevel 1 (
 )
 
 copy /y widget.ico "%OUT_DIR%\widget.ico" >nul
+if errorlevel 1 exit /b 1
+"%PYTHON_EXE%" check_pe.py "%OUT_DIR%" "%ARCH%"
+if errorlevel 1 exit /b 1
 
 echo.
 echo ==============================================================
@@ -111,3 +107,5 @@ echo     - %OUT_DIR%\PoryadokClient.exe
 echo     - %OUT_DIR%\widget.ico
 echo ==============================================================
 if not defined NO_PAUSE pause
+
+exit /b 0

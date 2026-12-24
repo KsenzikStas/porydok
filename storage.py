@@ -21,8 +21,11 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
+
+import update_security
 
 ROLES = ("employee", "dept_head", "unit_head", "admin")
 MANAGER_ROLES = ("dept_head", "unit_head", "admin")
@@ -31,6 +34,12 @@ MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MiB
 MAX_ATTACHMENTS_PER_TASK = 5
 MESSAGE_COOLDOWN_SEC = 3.0
 HYDRATE_BATCH_SIZE = 450
+TASK_JSON_CACHE_MAX_BYTES = 16 * 1024 * 1024
+TASK_JSON_CACHE_MAX_ENTRIES = 32
+SESSION_IDLE_SECONDS = 30 * 60
+SESSION_MAX_SECONDS = 12 * 60 * 60
+REMEMBER_IDLE_SECONDS = 7 * 24 * 60 * 60
+REMEMBER_MAX_SECONDS = 30 * 24 * 60 * 60
 
 
 class RateLimitError(ValueError):
@@ -140,6 +149,14 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+def _manual_task_date(value: Any) -> str:
+    """Normalize a manually entered task deadline; import/migration has its own parser."""
+    try:
+        return datetime.date.fromisoformat(str(value).strip()).isoformat()
+    except ValueError as exc:
+        raise ValueError("Укажите корректный срок в формате ГГГГ-ММ-ДД") from exc
+
+
 def _now_iso() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -167,6 +184,9 @@ class SQLiteTaskStore:
         os.makedirs(self.uploads_dir, exist_ok=True)
         os.makedirs(self.updates_dir, exist_ok=True)
         self._lock = threading.RLock()
+        self._task_json_cache = OrderedDict()  # key: user identity + permissions + filters
+        self._task_json_cache_revision = None
+        self._task_json_cache_bytes = 0
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -352,11 +372,28 @@ class SQLiteTaskStore:
                 if "plan_id" not in cols:
                     conn.execute("ALTER TABLE tasks ADD COLUMN plan_id INTEGER REFERENCES plans(id) ON DELETE SET NULL")
 
+                # One-time migration: old bearer tokens were kept in plaintext.
+                if not conn.execute("SELECT 1 FROM meta WHERE key = 'hashed_sessions_v1'").fetchone():
+                    conn.execute("DELETE FROM sessions")
+                    conn.execute("INSERT INTO meta(key, value) VALUES ('hashed_sessions_v1', '1')")
+                conn.execute("CREATE INDEX IF NOT EXISTS ix_sessions_user ON sessions(user_id)")
+
                 # Stage 5 verified composite indexes
                 conn.execute("CREATE INDEX IF NOT EXISTS ix_messages_task_seq ON task_messages(task_id, seq)")
                 conn.execute("CREATE INDEX IF NOT EXISTS ix_history_task_id ON task_history(task_id, id)")
                 conn.execute("CREATE INDEX IF NOT EXISTS ix_tasks_arch_pers_date ON tasks(archived, is_personal, date)")
                 conn.execute("CREATE INDEX IF NOT EXISTS ix_tasks_plan ON tasks(plan_id)")
+                # Revision is changed in the SAME SQLite transaction as every task-view dependency.
+                # Sessions are intentionally absent: touching a session does not alter a task view.
+                # The triggers also cover direct SQL writes, imports, and foreign-key cascades.
+                conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('task_view_revision','0')")
+                for table in ("tasks", "task_messages", "task_message_reads", "task_attachments",
+                              "task_coassignees", "users", "departments"):
+                    for action in ("INSERT", "UPDATE", "DELETE"):
+                        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS task_view_revision_{table}_{action.lower()}
+                            AFTER {action} ON {table} BEGIN
+                              UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'task_view_revision';
+                            END""")
                 conn.commit()
             finally:
                 conn.close()
@@ -668,6 +705,7 @@ class SQLiteTaskStore:
                 target = conn.execute("SELECT id, role, is_active FROM users WHERE id = ?", (user_id,)).fetchone()
                 if not target:
                     return False
+                self._check_user_management(actor, target["role"])
                 if target["role"] == "admin" and target["is_active"]:
                     other_admins = conn.execute(
                         "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
@@ -726,7 +764,10 @@ class SQLiteTaskStore:
         full_name: str,
         role: str = "employee",
         department_id: Optional[int] = None,
+        actor: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if actor is not None:
+            self._check_user_management(actor, role)
         clean_login = login.strip()
         clean_name = full_name.strip() or clean_login
         if not clean_login:
@@ -759,13 +800,30 @@ class SQLiteTaskStore:
             finally:
                 conn.close()
 
-    def update_user(self, user_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _check_user_management(actor: Dict[str, Any], target_role: str) -> None:
+        if actor["role"] == "admin":
+            return
+        if actor["role"] != "unit_head" or target_role not in ("employee", "dept_head"):
+            raise PermissionError("Недостаточно прав для управления этой учётной записью")
+
+    def update_user(self, user_id: int, updates: Dict[str, Any],
+                    actor: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
             conn = self._connect()
             try:
                 existing = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
                 if not existing:
                     return None
+                if actor is not None:
+                    self._check_user_management(actor, existing["role"])
+                    self._check_user_management(actor, updates.get("role", existing["role"]))
+                if existing["role"] == "admin" and existing["is_active"] and (
+                    updates.get("role", "admin") != "admin" or not updates.get("is_active", True)
+                ):
+                    others = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND is_active=1 AND id != ?", (user_id,)).fetchone()[0]
+                    if not others:
+                        raise ValueError("Нельзя отключить или понизить единственного активного администратора")
                 fields: List[str] = []
                 params: List[Any] = []
                 if "login" in updates and updates["login"] is not None:
@@ -805,7 +863,7 @@ class SQLiteTaskStore:
                         conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", params)
                     except sqlite3.IntegrityError as exc:
                         raise ValueError("Пользователь с таким логином уже существует") from exc
-                    if updates.get("is_active") is False:
+                    if any(key in updates for key in ("password", "login", "role", "department_id", "is_active")):
                         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                     conn.commit()
                 return self.get_user(user_id)
@@ -862,61 +920,84 @@ class SQLiteTaskStore:
     # ------------------------------------------------------------------
     # Authentication & Sessions
     # ------------------------------------------------------------------
+    @staticmethod
+    def _session_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
     def authenticate(self, login: str, password: str, remember: bool = False) -> Optional[Tuple[str, Dict[str, Any]]]:
         norm = normalize_text(login)
-        if not norm or not password:
+        if not norm or not password or len(login) > 256 or len(password) > 1024:
+            return None
+        # Do not keep the database lock during the expensive password check.
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT id, password_hash FROM users WHERE login_norm = ? AND is_active = 1", (norm,)).fetchone()
+            finally:
+                conn.close()
+        if not row or not verify_password(password, row["password_hash"]):
             return None
         with self._lock:
             conn = self._connect()
             try:
-                row = conn.execute(
-                    """SELECT u.*, COALESCE(d.name, '') AS department_name
-                       FROM users u LEFT JOIN departments d ON d.id = u.department_id
-                       WHERE u.login_norm = ? AND u.is_active = 1""",
-                    (norm,),
-                ).fetchone()
-                if not row or not verify_password(password, row["password_hash"]):
+                current = conn.execute("""SELECT u.*, COALESCE(d.name, '') AS department_name
+                    FROM users u LEFT JOIN departments d ON d.id = u.department_id
+                    WHERE u.id = ? AND u.login_norm = ? AND u.is_active = 1 AND u.password_hash = ?""",
+                    (row["id"], norm, row["password_hash"])).fetchone()
+                if not current:
                     return None
                 token = secrets.token_urlsafe(32)
                 now = _now_iso()
-                conn.execute(
-                    "INSERT INTO sessions(token, user_id, remember, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-                    (token, row["id"], 1 if remember else 0, now, now),
-                )
+                # Prune long-expired sessions; detailed expiry is checked on use.
+                cutoff = (datetime.datetime.now() - datetime.timedelta(seconds=REMEMBER_MAX_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+                conn.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
+                conn.execute("INSERT INTO sessions(token, user_id, remember, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+                    (self._session_hash(token), row["id"], int(remember), now, now))
                 conn.commit()
-                return token, self._public_user(row)
+                return token, self._public_user(current)
             finally:
                 conn.close()
 
-    def get_user_by_token(self, token: str) -> Optional[Dict[str, Any]]:
-        if not token:
+    def get_user_by_token(self, token: str, touch: bool = True) -> Optional[Dict[str, Any]]:
+        if not token or len(token) > 128:
             return None
+        digest = self._session_hash(token)
         with self._lock:
             conn = self._connect()
             try:
-                row = conn.execute(
-                    """SELECT u.*, COALESCE(d.name, '') AS department_name
-                       FROM sessions s
-                       JOIN users u ON u.id = s.user_id
-                       LEFT JOIN departments d ON d.id = u.department_id
-                       WHERE s.token = ? AND u.is_active = 1""",
-                    (token,),
-                ).fetchone()
+                row = conn.execute("""SELECT u.*, COALESCE(d.name, '') AS department_name,
+                    s.created_at AS session_created, s.last_seen_at AS session_seen, s.remember AS session_remember
+                    FROM sessions s JOIN users u ON u.id = s.user_id
+                    LEFT JOIN departments d ON u.department_id = d.id
+                    WHERE s.token = ? AND u.is_active = 1""", (digest,)).fetchone()
                 if not row:
                     return None
-                conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token = ?", (_now_iso(), token))
-                conn.commit()
+                now = datetime.datetime.now()
+                idle = REMEMBER_IDLE_SECONDS if row["session_remember"] else SESSION_IDLE_SECONDS
+                maximum = REMEMBER_MAX_SECONDS if row["session_remember"] else SESSION_MAX_SECONDS
+                try:
+                    expires = ((now - datetime.datetime.strptime(row["session_created"], "%Y-%m-%d %H:%M:%S")).total_seconds() >= maximum or
+                               (now - datetime.datetime.strptime(row["session_seen"], "%Y-%m-%d %H:%M:%S")).total_seconds() >= idle)
+                except (ValueError, TypeError):
+                    expires = True
+                if expires:
+                    conn.execute("DELETE FROM sessions WHERE token = ?", (digest,))
+                    conn.commit()
+                    return None
+                if touch:
+                    conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token = ?", (_now_iso(), digest))
+                    conn.commit()
                 return self._public_user(row)
             finally:
                 conn.close()
 
     def logout(self, token: str) -> None:
-        if not token:
+        if not token or len(token) > 128:
             return
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                conn.execute("DELETE FROM sessions WHERE token = ?", (self._session_hash(token),))
                 conn.commit()
             finally:
                 conn.close()
@@ -1181,8 +1262,11 @@ class SQLiteTaskStore:
                 co_names_by_task.setdefault(c["task_id"], []).append(str(c["full_name"]))
 
         result: List[Dict[str, Any]] = []
+        # sqlite3.Row name access scans column names; zip once with the column schema.
+        # Wide task rows benefit particularly (linear rather than repeated lookups).
+        column_names = rows[0].keys()
         for r in rows:
-            d = dict(r)
+            d = dict(zip(column_names, r))
             d["is_personal"] = bool(d["is_personal"])
             d["direct_from_unit_head"] = bool(d["direct_from_unit_head"])
             d["needs_binding"] = bool(d["needs_binding"])
@@ -1256,6 +1340,57 @@ class SQLiteTaskStore:
         archived_mode: str = "active",
     ) -> List[Dict[str, Any]]:
         """archived_mode: 'active' (default), 'only' (archived only), 'all'."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")  # consistent snapshot for rows, messages, reads and attachments
+                return self._list_tasks_for_user(conn, user, only_mine, archived_mode)
+            finally:
+                conn.close()
+
+    def list_tasks_json_for_user(self, user: Dict[str, Any], only_mine: bool = False,
+                                 archived_mode: str = "active") -> bytes:
+        """Bounded per-user JSON cache for GET only, never reused for another user or role.
+
+        Authentication is still performed on every HTTP request. Recheck user access and
+        revision in the same read snapshot as hydration; any task-view write invalidates
+        all cached bodies transactionally (including a commit by an external SQLite writer).
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")
+                current = self._get_user_locked(conn, int(user["id"]))
+                if (not current or not current["is_active"] or current["role"] != user["role"]
+                        or current["department_id"] != user["department_id"]):
+                    raise PermissionError("Права пользователя изменились; повторите вход")
+                row = conn.execute("SELECT value FROM meta WHERE key = 'task_view_revision'").fetchone()
+                revision = row[0] if row is not None else None
+                if revision is None or revision != self._task_json_cache_revision:
+                    self._task_json_cache.clear()
+                    self._task_json_cache_bytes = 0
+                    self._task_json_cache_revision = revision
+                key = (int(current["id"]), current["role"], current["department_id"], bool(only_mine), archived_mode)
+                cached = self._task_json_cache.get(key)
+                if cached is not None:
+                    self._task_json_cache.move_to_end(key)
+                    return cached
+                data = self._list_tasks_for_user(conn, current, only_mine, archived_mode)
+                body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if revision is not None and len(body) <= TASK_JSON_CACHE_MAX_BYTES:
+                    while self._task_json_cache and (
+                            self._task_json_cache_bytes + len(body) > TASK_JSON_CACHE_MAX_BYTES
+                            or len(self._task_json_cache) >= TASK_JSON_CACHE_MAX_ENTRIES):
+                        _, evicted = self._task_json_cache.popitem(last=False)
+                        self._task_json_cache_bytes -= len(evicted)
+                    self._task_json_cache[key] = body
+                    self._task_json_cache_bytes += len(body)
+                return body
+            finally:
+                conn.close()
+
+    def _list_tasks_for_user(self, conn: sqlite3.Connection, user: Dict[str, Any],
+                             only_mine: bool, archived_mode: str) -> List[Dict[str, Any]]:
         uid = int(user["id"])
         role = user["role"]
         dept_id = user.get("department_id")
@@ -1328,30 +1463,24 @@ class SQLiteTaskStore:
             sql += " WHERE " + " AND ".join(where_parts)
         sql += " " + order_sql
 
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(sql, params).fetchall()
-                all_tasks = self._hydrate_tasks(conn, rows, for_user_id=uid)
-                visible: List[Dict[str, Any]] = []
-                for t in all_tasks:
-                    if not self._can_view(user, t):
-                        continue
-                    is_mine = (
-                        t["assignee_id"] == uid
-                        or uid in t.get("coassignee_ids", ())
-                        or (t["is_personal"] and t["owner_id"] == uid)
-                        or (t["created_by_id"] == uid and t["assignee_id"] in (None, uid))
-                        or self._is_shared_task(t)
-                    )
-                    if only_mine and role == "employee" and not is_mine:
-                        continue
-                    t_copy = dict(t)
-                    t_copy["is_mine"] = is_mine
-                    visible.append(t_copy)
-                return visible
-            finally:
-                conn.close()
+        rows = conn.execute(sql, params).fetchall()
+        all_tasks = self._hydrate_tasks(conn, rows, for_user_id=uid)
+        visible: List[Dict[str, Any]] = []
+        for t in all_tasks:
+            if not self._can_view(user, t):
+                continue
+            is_mine = (
+                t["assignee_id"] == uid
+                or uid in t.get("coassignee_ids", ())
+                or (t["is_personal"] and t["owner_id"] == uid)
+                or (t["created_by_id"] == uid and t["assignee_id"] in (None, uid))
+                or self._is_shared_task(t)
+            )
+            if only_mine and role == "employee" and not is_mine:
+                continue
+            t["is_mine"] = is_mine
+            visible.append(t)
+        return visible
 
     def create_task(self, user: Dict[str, Any], body: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         """Create a work or personal task. Returns (task, optional_event_info)."""
@@ -1360,7 +1489,7 @@ class SQLiteTaskStore:
             raise ValueError("Название задачи пустое")
 
         is_personal = bool(body.get("is_personal", False))
-        date_str = str(body.get("date") or datetime.date.today().isoformat())
+        date_str = _manual_task_date(body.get("date") or datetime.date.today().isoformat())
         assignee_id_raw = body.get("assignee_id")
         assignee_txt = str(body.get("assignee") or "").strip()
 
@@ -1403,6 +1532,8 @@ class SQLiteTaskStore:
                     elif user["role"] == "employee":
                         target_user = user
 
+                    if user["role"] == "employee" and target_user is None:
+                        raise PermissionError("Сотрудник может создавать задачи только для себя")
                     if target_user is not None:
                         # Enforce department scope for non-top roles
                         if user["role"] == "employee" and target_user["id"] != user["id"]:
@@ -1577,9 +1708,9 @@ class SQLiteTaskStore:
         new_date: str,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         task_id = task["id"]
+        if task["done"]:
+            raise ValueError("Нельзя перенести срок завершённой задачи")
         if action == "request_reschedule":
-            if task["done"]:
-                raise ValueError("Нельзя перенести срок завершённой задачи")
             if not self._is_executor(user, task) and user["role"] == "employee":
                 raise PermissionError("Запросить перенос срока может только исполнитель или соисполнитель")
             clean_date = str(new_date or "").strip()
@@ -1593,7 +1724,7 @@ class SQLiteTaskStore:
 
             if task["is_personal"] or (user["role"] == "unit_head" and task["assignee_id"] == user["id"]):
                 conn.execute(
-                    "UPDATE tasks SET date = ?, requested_date = '', requested_date_reason = '' WHERE id = ?",
+                    "UPDATE tasks SET date = ?, requested_date = '', requested_date_reason = '', requested_date_by_id = NULL, requested_date_by_name = '' WHERE id = ?",
                     (dt.isoformat(), task_id),
                 )
                 self._record_history(conn, task_id, user, "reschedule_approved", task["date"], dt.isoformat(), clean_reason)
@@ -1753,7 +1884,7 @@ class SQLiteTaskStore:
         new_returned = 0
         new_in_progress = 0
         new_stage = ""
-        accepted_by_id = task["accepted_by_id"]
+        accepted_by_id = None
         note = ""
         notify_event: Optional[Dict[str, Any]] = None
 
@@ -1833,6 +1964,11 @@ class SQLiteTaskStore:
                WHERE id=?""",
             (new_done, new_accepted, accepted_by_id, new_review, new_stage, new_returned, new_in_progress, task_id),
         )
+        if (new_done or action == "reopen") and task["requested_date"]:
+            # Completion makes an outstanding (not yet approved) postponement moot;
+            # reopening legacy completed tasks also discards their stale requests.
+            conn.execute("UPDATE tasks SET requested_date = '', requested_date_reason = '', requested_date_by_id = NULL, requested_date_by_name = '' WHERE id = ?", (task_id,))
+            note = (note + "; " if note else "") + "Неутверждённый перенос срока закрыт"
         if action == "submit" and isinstance(patch, dict) and patch.get("completion_ref") is not None:
             cref = str(patch["completion_ref"]).strip()[:300]
             conn.execute("UPDATE tasks SET completion_ref = ? WHERE id = ?", (cref, task_id))
@@ -1911,8 +2047,13 @@ class SQLiteTaskStore:
         params: List[Any] = []
         for col in ("title", "date", "tag", "color", "project"):
             if col in patch and patch[col] is not None:
+                value = str(patch[col]).strip()
+                if col == "title" and not value:
+                    raise ValueError("Название задачи пустое")
+                if col == "date":
+                    value = _manual_task_date(value)
                 fields.append(f"{col} = ?")
-                params.append(str(patch[col]).strip())
+                params.append(value)
         if "completion_ref" in patch and patch["completion_ref"] is not None:
             fields.append("completion_ref = ?")
             params.append(str(patch["completion_ref"]).strip()[:300])
@@ -1929,6 +2070,10 @@ class SQLiteTaskStore:
             params.extend([shared_label, shared_dept_id])
         elif "assignee_id" in patch and not task["is_personal"]:
             aid = patch["assignee_id"]
+            if user["role"] == "employee":
+                if aid not in (None, "") and int(aid) != user["id"]:
+                    raise PermissionError("Сотрудник может назначать задачи только себе")
+                aid = user["id"]  # UI's default assignee means self for employees.
             if aid is None:
                 fields.extend(["assignee_id = NULL", "needs_binding = 0"])
             else:
@@ -1940,8 +2085,15 @@ class SQLiteTaskStore:
                 fields.extend(["assignee_id = ?", "assignee = ?", "department_id = ?", "needs_binding = 0"])
                 params.extend([target["id"], target["full_name"], target["department_id"]])
         elif "assignee" in patch and patch["assignee"] is not None and not task["is_personal"]:
-            fields.append("assignee = ?")
-            params.append(str(patch["assignee"]).strip())
+            label = str(patch["assignee"]).strip()
+            if user["role"] == "employee":
+                if label and normalize_text(label) != normalize_text(user["full_name"]):
+                    raise PermissionError("Сотрудник может назначать задачи только себе")
+                fields.extend(["assignee_id = ?", "assignee = ?", "department_id = ?", "needs_binding = 0"])
+                params.extend([user["id"], user["full_name"], user["department_id"]])
+            else:
+                fields.append("assignee = ?")
+                params.append(label)
 
         old_assignee_id = task.get("assignee_id")
         old_co_ids = set(task.get("coassignee_ids") or ())
@@ -2004,6 +2156,8 @@ class SQLiteTaskStore:
                     raise PermissionError("Поручение недоступно")
 
                 from_state = self._state_label(task)
+                if task["archived"] and action != "restore":
+                    raise ValueError("Задача находится в архиве. Сначала восстановите её.")
 
                 if action is not None:
                     if action == "restore":
@@ -2017,9 +2171,6 @@ class SQLiteTaskStore:
                         self._record_history(conn, task_id, user, "restored", "archived", self._state_label(updated), "Восстановлено из архива")
                         conn.commit()
                         return updated, None
-
-                    if task["archived"]:
-                        raise ValueError("Задача находится в архиве. Сначала восстановите её.")
 
                     if action in ("request_reschedule", "approve_reschedule", "reject_reschedule"):
                         updated, notify_ev = self._handle_reschedule_locked(conn, user, task, action, reason, new_date)
@@ -2047,6 +2198,8 @@ class SQLiteTaskStore:
                     return None
                 if not self._can_view(user, task):
                     raise PermissionError("Поручение недоступно")
+                if task["archived"]:
+                    raise PermissionError("Задача находится в архиве. Сначала восстановите её.")
                 if self.message_cooldown_sec > 0:
                     key = (int(user["id"]), task_id)
                     now_mono = time.monotonic()
@@ -2308,6 +2461,8 @@ class SQLiteTaskStore:
                     dst_conn = sqlite3.connect(stage_db)
                     try:
                         src_conn.backup(dst_conn)
+                        dst_conn.execute("DELETE FROM sessions")
+                        dst_conn.commit()
                         dst_conn.row_factory = sqlite3.Row
                         att_rows = dst_conn.execute(
                             """SELECT id, task_id, original_name, stored_name, size_bytes, sha256
@@ -2735,6 +2890,8 @@ class SQLiteTaskStore:
                     return None
                 if not self._can_view(user, task):
                     raise PermissionError("Поручение недоступно")
+                if task["archived"]:
+                    raise PermissionError("Задача находится в архиве. Сначала восстановите её.")
                 current_cnt = conn.execute(
                     "SELECT COUNT(*) FROM task_attachments WHERE task_id = ?", (task_id,)
                 ).fetchone()[0]
@@ -2835,6 +2992,8 @@ class SQLiteTaskStore:
                 if found is None:
                     return None
                 row, task = found
+                if task["archived"]:
+                    raise PermissionError("Задача находится в архиве. Сначала восстановите её.")
                 if row["uploaded_by_id"] != user["id"] and not self._can_edit_or_delete(user, task):
                     raise PermissionError("Удалить вложение может только его автор или руководитель")
                 stored_name = str(row["stored_name"])
@@ -2848,57 +3007,58 @@ class SQLiteTaskStore:
             self._cleanup_unreferenced_uploads_after_commit([stored_name])
         return task_id
 
-    def build_task_archive(self, user: Dict[str, Any], task_id: str) -> Optional[Tuple[str, bytes]]:
-        """Build a ZIP archive named after the task containing task info + all attached files."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                task = self._get_task_locked(conn, task_id)
-                if task is None:
-                    return None
-                if not self._can_view(user, task):
-                    raise PermissionError("Поручение недоступно")
-                att_rows = conn.execute(
-                    "SELECT * FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC",
-                    (task_id,),
-                ).fetchall()
+    def build_task_archive_file(self, user: Dict[str, Any], task_id: str) -> Optional[Tuple[str, str, int]]:
+        """Create a consistent task snapshot, compress to disk outside the store lock.
 
-                archive_base = sanitize_filename(task["title"]) or f"task_{task_id[:8]}"
-                archive_name = f"{archive_base[:80]}.zip"
+        Return (filename, temp_zip_path, size_bytes); the caller removes temp_zip_path.
+        """
+        with tempfile.TemporaryDirectory(prefix="tw_task_stage_") as stage:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    task = self._get_task_locked(conn, task_id)
+                    if task is None:
+                        return None
+                    if not self._can_view(user, task):
+                        raise PermissionError("Поручение недоступно")
+                    att_rows = conn.execute(
+                        "SELECT * FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC", (task_id,),
+                    ).fetchall()
 
-                info_lines = [
-                    f"Задача: {task['title']}",
-                    f"ID: {task['id']}",
-                    f"Срок: {task['date']}",
-                    f"Исполнитель: {task['assignee'] or 'не указан'}",
-                    f"Реквизит выполнения: {task.get('completion_ref') or 'не указан'}",
-                    f"Группа: {task['project']}",
-                    f"Состояние: {self._state_label(task)}",
-                    f"Личная: {'да' if task['is_personal'] else 'нет'}",
-                    "",
-                    "=== Вложения ===",
-                ]
-                if att_rows:
-                    for a in att_rows:
-                        info_lines.append(f"- {a['original_name']} ({a['size_bytes']} байт, {a['uploaded_by_name']}, {a['created_at']})")
-                else:
-                    info_lines.append("(вложений нет)")
+                    archive_base = sanitize_filename(task["title"]) or f"task_{task_id[:8]}"
+                    archive_name = f"{archive_base[:80]}.zip"
 
-                info_lines.extend(["", "=== Обсуждение ==="])
-                if task["questions"]:
-                    for q in task["questions"]:
-                        info_lines.append(f"[{q['created_at']}] {q['author']}: {q['text']}")
-                else:
-                    info_lines.append("(сообщений нет)")
+                    info_lines = [
+                        f"Задача: {task['title']}",
+                        f"ID: {task['id']}",
+                        f"Срок: {task['date']}",
+                        f"Исполнитель: {task['assignee'] or 'не указан'}",
+                        f"Реквизит выполнения: {task.get('completion_ref') or 'не указан'}",
+                        f"Группа: {task['project']}",
+                        f"Состояние: {self._state_label(task)}",
+                        f"Личная: {'да' if task['is_personal'] else 'нет'}",
+                        "",
+                        "=== Вложения ===",
+                    ]
+                    if att_rows:
+                        for a in att_rows:
+                            info_lines.append(f"- {a['original_name']} ({a['size_bytes']} байт, {a['uploaded_by_name']}, {a['created_at']})")
+                    else:
+                        info_lines.append("(вложений нет)")
 
-                buf = io.BytesIO()
-                used_names = set()
-                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr("описание_задачи.txt", ("\n".join(info_lines) + "\n").encode("utf-8"))
-                    for a in att_rows:
+                    info_lines.extend(["", "=== Обсуждение ==="])
+                    if task["questions"]:
+                        for q in task["questions"]:
+                            info_lines.append(f"[{q['created_at']}] {q['author']}: {q['text']}")
+                    else:
+                        info_lines.append("(сообщений нет)")
+
+                    staged = []
+                    used_names = set()
+                    for i, a in enumerate(att_rows):
                         full_path = os.path.join(self.uploads_dir, os.path.basename(a["stored_name"]))
-                        if not os.path.exists(full_path):
-                            continue
+                        if not os.path.isfile(full_path):
+                            raise FileNotFoundError(f"Файл вложения отсутствует: {a['original_name']}")
                         orig = sanitize_filename(a["original_name"]) or a["stored_name"]
                         arc_name = orig
                         idx = 2
@@ -2907,11 +3067,40 @@ class SQLiteTaskStore:
                             arc_name = f"{stem}_{idx}{ext}"
                             idx += 1
                         used_names.add(arc_name.lower())
-                        zf.write(full_path, arcname=f"файлы/{arc_name}")
+                        snapshot = os.path.join(stage, str(i))
+                        # Copy in bounded chunks (shutil) under the lock, so concurrent deletion
+                        # or replacement cannot change the compressed snapshot.
+                        shutil.copy2(full_path, snapshot)
+                        staged.append((snapshot, arc_name))
+                finally:
+                    conn.close()
 
-                return archive_name, buf.getvalue()
-            finally:
-                conn.close()
+            fd, tmp_zip = tempfile.mkstemp(prefix="tw_task_", suffix=".zip")
+            os.close(fd)
+            try:
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("описание_задачи.txt", ("\n".join(info_lines) + "\n").encode("utf-8"))
+                    for snapshot, arc_name in staged:
+                        zf.write(snapshot, arcname=f"файлы/{arc_name}")
+                return archive_name, tmp_zip, os.path.getsize(tmp_zip)
+            except BaseException:
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+                raise
+
+    def build_task_archive(self, user: Dict[str, Any], task_id: str) -> Optional[Tuple[str, bytes]]:
+        """Compatibility wrapper; the HTTP handler streams build_task_archive_file directly."""
+        arc = self.build_task_archive_file(user, task_id)
+        if arc is None:
+            return None
+        name, path, _size = arc
+        try:
+            with open(path, "rb") as f:
+                return name, f.read()
+        finally:
+            os.remove(path)
 
     def _resolve_imported_item_locked(
         self,
@@ -3898,52 +4087,52 @@ class SQLiteTaskStore:
         payload: bytes,
         notes: str = "",
     ) -> Dict[str, Any]:
-        if user["role"] not in ("admin", "unit_head"):
-            raise PermissionError("Загрузка обновлений клиента доступна только администратору или руководителю подразделения")
+        if user["role"] != "admin":
+            raise PermissionError("Публикация обновлений доступна только администратору")
         arch_clean = arch.strip().lower()
-        if arch_clean not in ("x64", "x86"):
-            raise ValueError("Разрядность должна быть 'x64' или 'x86'")
-        ver_clean = version.strip()
-        if not re.fullmatch(r"\d+\.\d+(?:\.\d+){0,2}", ver_clean):
-            raise ValueError("Версия должна быть в формате X.Y.Z (например 6.8.0)")
-        if not payload or len(payload) < 1024:
-            raise ValueError("Файл обновления пустой или повреждён")
-        if len(payload) > MAX_ATTACHMENT_BYTES:
-            raise ValueError("Файл обновления превышает лимит 50 МБ")
-        if not payload.startswith(b"MZ"):
-            raise ValueError("Ожидается исполняемый файл Windows (.exe)")
-
+        raw, release, signed_fields = update_security.unpack_release(
+            payload, self._update_public_key(), arch_clean, version.strip()
+        )
         with self._lock:
+            manifest = self._read_update_manifest()
+            builds = manifest.get("builds") if isinstance(manifest.get("builds"), dict) else {}
+            previous = builds.get(arch_clean)
+            if isinstance(previous, dict):
+                try:
+                    old_release = update_security.verify_info(previous, self._update_public_key(), arch_clean)
+                except ValueError:
+                    old_release = None  # legacy unsigned manifests never count as trusted releases
+                if old_release and update_security.version_tuple(release["version"]) <= update_security.version_tuple(old_release["version"]):
+                    raise ValueError("Версия должна быть новее уже опубликованной версии этой разрядности")
             os.makedirs(self.updates_dir, exist_ok=True)
-            fname = f"PoryadokClient_{arch_clean}.exe"
+            # Content-addressed file preserves the previous publication until the manifest commit.
+            fname = f"PoryadokClient_{arch_clean}_{release['sha256']}.exe"
             dst = os.path.join(self.updates_dir, fname)
             tmp = dst + ".tmp"
             with open(tmp, "wb") as f:
-                f.write(payload)
+                f.write(raw)
             os.replace(tmp, dst)
-
-            digest = hashlib.sha256(payload).hexdigest()
-            manifest = self._read_update_manifest()
-            builds = manifest.get("builds") if isinstance(manifest.get("builds"), dict) else {}
             builds[arch_clean] = {
-                "filename": fname,
-                "sha256": digest,
-                "size": len(payload),
-                "version": ver_clean,
-                "updated_at": _now_display(),
+                **release, **signed_fields, "filename": fname, "updated_at": _now_display(),
             }
-            manifest["version"] = ver_clean
-            manifest["notes"] = str(notes or "").strip()[:500]
-            manifest["updated_at"] = _now_display()
-            manifest["updated_by"] = user["full_name"]
-            manifest["builds"] = builds
-
+            manifest.update({"version": release["version"], "notes": release["notes"],
+                             "updated_at": _now_display(), "updated_by": user["full_name"], "builds": builds})
             mpath = self._update_manifest_path()
             mtmp = mpath + ".tmp"
             with open(mtmp, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
             os.replace(mtmp, mpath)
+            if isinstance(previous, dict) and previous.get("filename") != fname:
+                old_name = str(previous.get("filename", ""))
+                if re.fullmatch(r"PoryadokClient_" + arch_clean + r"_[0-9a-f]{64}\.exe", old_name):
+                    try:
+                        os.remove(os.path.join(self.updates_dir, old_name))
+                    except OSError:
+                        pass
             return self.get_client_update_info(arch_clean)
+
+    def _update_public_key(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(self.db_path)), update_security.PUBLIC_KEY_FILENAME)
 
     def get_client_update_info(self, arch: str = "") -> Dict[str, Any]:
         with self._lock:
@@ -3953,8 +4142,13 @@ class SQLiteTaskStore:
             for a_key in ("x64", "x86"):
                 b = builds.get(a_key)
                 if isinstance(b, dict) and b.get("filename"):
-                    fpath = os.path.join(self.updates_dir, os.path.basename(str(b["filename"])))
-                    if os.path.exists(fpath):
+                    try:
+                        release = update_security.verify_info(b, self._update_public_key(), a_key)
+                    except ValueError:
+                        continue  # never advertise a legacy or untrusted publication
+                    fname = f"PoryadokClient_{a_key}_{release['sha256']}.exe"
+                    fpath = os.path.join(self.updates_dir, fname)
+                    if b["filename"] == fname and os.path.isfile(fpath) and os.path.getsize(fpath) == release["size"]:
                         clean_builds[a_key] = b
             arch_clean = arch.strip().lower()
             if arch_clean in ("x64", "x86"):
@@ -3964,7 +4158,8 @@ class SQLiteTaskStore:
                         "available": True,
                         "arch": arch_clean,
                         "version": str(b.get("version") or manifest.get("version") or ""),
-                        "notes": str(manifest.get("notes") or ""),
+                        "notes": str(b["notes"]),
+                        "signed_manifest": b["signed_manifest"], "signature": b["signature"],
                         "sha256": str(b.get("sha256") or ""),
                         "size": int(b.get("size") or 0),
                         "filename": str(b.get("filename") or f"PoryadokClient_{arch_clean}.exe"),
@@ -4003,5 +4198,11 @@ class SQLiteTaskStore:
             fpath = os.path.join(self.updates_dir, fname)
             if not os.path.exists(fpath):
                 return None
-            with open(fpath, "rb") as f:
-                return "PoryadokClient.exe", f.read()
+            try:
+                with open(fpath, "rb") as f:
+                    raw = f.read(update_security.MAX_EXE_BYTES + 1)
+                release = update_security.verify_info(info, self._update_public_key(), arch_clean)
+                update_security.verify_payload(raw, release)
+            except (OSError, ValueError):
+                return None
+            return "PoryadokClient.exe", raw

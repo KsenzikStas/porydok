@@ -1,0 +1,104 @@
+name: Tests and Windows builds
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Check that ignored runtime data are not tracked
+        run: python -c "import subprocess, sys; paths=subprocess.check_output(['git', 'ls-files', '-ci', '--exclude-standard'], text=True); print(paths); sys.exit(bool(paths.strip()))"
+      - name: Python syntax
+        run: python -m compileall -q .
+      - name: Desktop tests (Windows)
+        if: runner.os == 'Windows'
+        run: python -B -m unittest discover -v
+      - name: Desktop tests (Linux headless)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth tk
+          xvfb-run -a python -B -m unittest discover -v
+      - name: JavaScript syntax
+        run: |
+          python -c "from web_ui import APP_JS, THEME_JS; from pathlib import Path; Path('app-ci.js').write_text(APP_JS, encoding='utf-8'); Path('theme-ci.js').write_text(THEME_JS, encoding='utf-8')"
+          node --check app-ci.js
+          node --check theme-ci.js
+          node test_web_live_update.js
+      - name: Real Chromium web app E2E (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PORYADOK_BROWSER_TEST: '1'
+          UI_SCREENSHOT_DIR: ui-screenshots/web
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium --only-shell
+          python -B -m unittest -v test_web_browser
+      - name: Save synthetic web UI screenshots
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-ui-screenshots
+          path: ui-screenshots/web/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  windows-build:
+    needs: tests
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [x86, x64]
+    env:
+      NO_PAUSE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.8.10'
+          architecture: ${{ matrix.architecture }}
+      - name: Test release Python runtime
+        run: python -B -m unittest discover -v
+      - name: Download locked wheels for architecture
+        shell: cmd
+        run: prepare_pyinstaller_wheels.bat
+      - name: Offline build (unsigned for CI only)
+        shell: cmd
+        run: build_exe_offline.bat
+      - name: Verify executable PE architecture
+        run: python check_pe.py dist/${{ matrix.architecture }} ${{ matrix.architecture }}
+      - name: Smoke real frozen server and client
+        run: python -B smoke_release.py dist/${{ matrix.architecture }} ${{ matrix.architecture }}
+      - name: Package verified unsigned Windows pilot
+        run: python -B package_release.py --arch ${{ matrix.architecture }}
+      - name: Upload Windows pilot ZIP and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT
+          path: |
+            dist/release/Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip
+            dist/release/Poryadok-7.3.0-Windows-${{ matrix.architecture }}-UNSIGNED-PILOT.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0

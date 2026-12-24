@@ -29,7 +29,7 @@ class LoginTest(unittest.TestCase):
         self.addCleanup(root.destroy)
         errors = []
         root.report_callback_exception = lambda *exc: errors.append(exc)
-        for name in ("save_cache", "save_config", "WindowsTrayIcon.start", "SSEWorker.start"):
+        for name in ("save_cache", "save_cache_async", "save_config", "WindowsTrayIcon.start", "SSEWorker.start"):
             mocked = patch("widget_client." + name)
             mocked.start()
             self.addCleanup(mocked.stop)
@@ -119,7 +119,7 @@ class ClientTest(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.errors = []
         self.root.report_callback_exception = lambda *exc: self.errors.append(exc)
-        for name in ("save_cache", "save_config", "WindowsTrayIcon.start", "SSEWorker.start",
+        for name in ("save_cache", "save_cache_async", "save_config", "WindowsTrayIcon.start", "SSEWorker.start",
                      "messagebox.showwarning", "messagebox.askyesno"):
             mock = patch("widget_client." + name)
             mock.start()
@@ -142,6 +142,68 @@ class ClientTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             self.root.update()
             time.sleep(.005)
+
+    def test_large_compact_list_paginates_and_searches_all_tasks(self):
+        app = self.app
+        tasks = [dict(id=str(n), title=f"Large list task {n}", date="2026-12-15", done=False)
+                 for n in range(250)]
+        with patch.object(client, "save_cache_async"):
+            app._handle_sync_payload({"tasks": tasks, "workflow": False})
+        self.assertEqual(len(app.tasks), 250)
+        self.assertEqual(len(app.cards), 100)
+        self.assertEqual(app._card_page_count, 3)
+        app._change_card_page(1)
+        self.assertEqual(set(app.cards), {str(n) for n in range(100, 200)})
+        app._change_card_page(1)
+        self.assertEqual(set(app.cards), {str(n) for n in range(200, 250)})
+        app.query.set("Large list task 249")
+        app._render_tasks()
+        self.assertEqual(set(app.cards), {"249"})
+        self.assertEqual(app._card_page, 0)
+        app.query.set("")
+        app._render_tasks()
+        self.assertEqual(len(app.cards), 100)
+        app._toggle_mode()
+        self.assertEqual(len(app.table.get_children()), 250)
+
+    def test_settings_session_rebuild_ignores_old_callback_and_disk_cache(self):
+        old = self.app
+        self.root.app = old
+        old.cfg.update({"session_token": "old-token", "user_login": "old", "user_id": 41,
+                        "user_department_id": 51})
+        old.users = [{"id": 41}]
+        stale = []
+        old._after(10, lambda: stale.append("timer"))
+        old._net_queue.put(("result", lambda: stale.append("network")))
+        settings = {"session_token": "new-token", "user_login": "new", "user_role": "employee",
+                    "server_url": "http://127.0.0.1:8000", "remember_login": False}
+        with patch.object(client, "LoginSettingsDialog") as dialog, \
+                patch.object(self.root, "wait_window"), \
+                patch.object(client, "http_request", return_value=(401, {})), \
+                patch.object(client, "load_cache", return_value=[{"id": "stale-private-task"}]) as cached:
+            dialog.return_value.result = settings
+            old._open_settings()
+            new = self.root.app
+            self.assertIsNot(old, new)
+            self.assertTrue(old.closing)
+            self.assertFalse(old._after_ids)
+            self.assertEqual(new.tasks, [])
+            self.assertEqual(new.users, [])
+            self.assertIsNone(new.cfg.get("user_id"))
+            self.assertIsNone(new.cfg.get("user_department_id"))
+            cached.assert_not_called()
+            self.assertEqual(new.cfg["user_login"], "new")
+            time.sleep(.17)
+            self.root.update()
+            self.assertEqual(stale, [])
+            new._replace_session()
+            self.assertFalse(hasattr(self.root, "app"))
+            self.assertFalse(new._after_ids)
+            self.assertFalse(self.root.bind("<F10>"))
+            self.assertTrue(self.root.bind("<Return>"))
+            time.sleep(.17)
+            self.root.update()
+            self.assertEqual(stale, [])
 
     def test_delayed_change(self):
         app = self.app
@@ -307,6 +369,140 @@ class ClientTest(unittest.TestCase):
         self.root.update()
         self.assertEqual(app.theme, "light")
 
+    def test_theme_transition_updates_live_dialogs_and_controls(self):
+        app = self.app
+        light, dark = client.THEMES["light"], client.THEMES["dark"]
+        task = dict(app.tasks[0], completion_ref="", attachments=[{"id": "a", "original_name": "Документ.pdf", "size_bytes": 100}],
+                    questions=[{"author": "Иванов", "text": "Тест", "created_at": "12:00"}])
+        dlg = client.TaskQuestionsDialog(self.root, task, "Иванов", lambda *_: None,
+                                         theme="light", accent=app.accent, accent_ink=app.ink,
+                                         on_download=lambda *_: None)
+        app.open_q_dialog = dlg
+        dlg.msg_var.set("Набросок сообщения")
+        dlg.ref_var.set("Неотправленный реквизит")
+        dlg.start_cooldown(3)
+        # Keep disabled/cooldown state but avoid a live timer in teardown.
+        dlg.after_cancel(dlg._cooldown_job)
+        dlg._cooldown_job = None
+        self.root.update()
+        app._toggle_theme()
+        self.root.update()
+        self.assertEqual(dlg.theme, "dark")
+        self.assertIs(dlg.pal, dark)
+        self.assertEqual(dlg.cget("bg"), dark["surface"])
+        self.assertEqual(dlg.entry.cget("bg"), dark["surface_alt"])
+        self.assertEqual(dlg.ref_entry.cget("fg"), dark["ink"])
+        self.assertEqual(dlg.msg_var.get(), "Набросок сообщения")
+        self.assertEqual(dlg.ref_var.get(), "Неотправленный реквизит")
+        self.assertEqual(dlg.send_btn.cget("state"), "disabled")
+        self.assertEqual(str(app.menu.cget("bg")), dark["surface"])
+        self.assertEqual(str(app.filters.cget("fg")), dark["ink"])
+        app.cfg["custom_color"] = "#D9A441"
+        app._paint_accent()
+        self.assertEqual(app.accent, "#D9A441")
+        self.assertEqual(dlg.send_btn.cget("bg"), "#D9A441")
+        self.assertGreaterEqual(client.contrast_ratio(dlg.send_btn.cget("fg"), dlg.send_btn.cget("bg")), 4.5)
+        app._toggle_theme()
+        self.root.update()
+        self.assertEqual(dlg.theme, "light")
+        self.assertEqual(dlg.entry.cget("bg"), light["surface_alt"])
+        self.assertEqual(dlg.msg_var.get(), "Набросок сообщения")
+        if dlg._cooldown_job is not None:
+            dlg.after_cancel(dlg._cooldown_job)
+        dlg.destroy()
+
+        # Login/settings and readonly Combobox/drop-down must follow the actual app theme.
+        app._toggle_theme()
+        settings = client.LoginSettingsDialog(self.root, app.cfg)
+        self.root.update()
+        self.assertEqual(settings.cget("bg"), dark["surface"])
+        form = settings.winfo_children()[0]
+        login_entry = form.grid_slaves(row=1, column=1)[0]
+        self.assertEqual(login_entry.cget("bg"), dark["surface_alt"])
+        self.assertEqual(login_entry.cget("fg"), dark["ink"])
+        app._toggle_theme()
+        self.assertEqual(settings.cget("bg"), light["surface"])
+        self.assertEqual(login_entry.cget("bg"), light["surface_alt"])
+        settings.destroy()
+
+        add = client.AddTaskDialog(self.root, app.selected_date, "Иванов", ["План"],
+                                   theme="light", accent=app.accent, accent_ink=app.ink)
+        add.title_var.set("Новая задача")
+        self.root.update()
+        app._toggle_theme()
+        self.root.update()
+        self.assertEqual(add.cget("bg"), dark["surface"])
+        self.assertEqual(add.title_var.get(), "Новая задача")
+        style = client.ttk.Style(self.root)
+        self.assertEqual(style.lookup("TCombobox", "fieldbackground", ("readonly",)), dark["surface_alt"])
+        self.assertEqual(style.lookup("TCombobox", "foreground", ("readonly",)), dark["ink"])
+        combos = [w for w in add.winfo_children()[0].winfo_children() if isinstance(w, client.ttk.Combobox)]
+        self.assertTrue(combos)
+        popup = combos[0].tk.call("ttk::combobox::PopdownWindow", str(combos[0]))
+        self.assertEqual(combos[0].tk.call(popup + ".f.l", "cget", "-background"), dark["surface"])
+        add.destroy()
+        app._toggle_theme()
+        self.assertEqual(style.lookup("TCombobox", "fieldbackground", ("readonly",)), light["surface_alt"])
+
+    def test_appearance_changes_its_own_theme_and_cancel_restores(self):
+        app = self.app
+        seen = []
+        def descend(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from descend(child)
+        def preview():
+            win = self.root.grab_current()
+            try:
+                dark_radio = next(w for w in descend(win) if isinstance(w, client.tk.Radiobutton)
+                                  and w.cget("text") == "Тёмная")
+                dark_radio.invoke()
+                seen.append((win.cget("bg"), app.theme))
+            finally:
+                win.tk.call(win.protocol("WM_DELETE_WINDOW"))
+        self.root.after(100, preview)
+        app._appearance()
+        self.assertEqual(seen, [(client.THEMES["dark"]["surface"], "dark")])
+        self.assertEqual(app.theme, "light")
+
+    def test_auxiliary_dialogs_use_dark_palette(self):
+        app = self.app
+        app._toggle_theme()
+        p = client.THEMES["dark"]
+        app.user_role = "admin"
+        app.is_admin = True
+        app.users = [{"id": 2, "login": "test", "full_name": "Тест", "is_active": True}]
+        app.departments = [{"id": 1, "name": "Отдел"}]
+        task = dict(app.tasks[0], id="synthetic", title="Тестовая задача")
+        app._bind_assignee(task)
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        self.assertEqual(win.cget("bg"), p["surface"])
+        win.destroy()
+        app._request_reschedule(task)
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        self.assertEqual(win.cget("bg"), p["surface"])
+        entries = [w for w in win.winfo_children()[0].winfo_children() if isinstance(w, client.tk.Entry)]
+        self.assertTrue(entries)
+        self.assertEqual(entries[0].cget("bg"), p["surface_alt"])
+        win.destroy()
+        with patch.object(client, "http_request", return_value=(200, [task])):
+            app._open_archive_dialog()
+            self.pump(lambda: any(isinstance(w, client.tk.Toplevel) and w.title() == "Архив задач"
+                                  for w in self.root.winfo_children()))
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        self.assertEqual(win.cget("bg"), p["surface"])
+        app._toggle_theme()
+        self.assertEqual(win.cget("bg"), client.THEMES["light"]["surface"])
+        win.destroy()
+        with patch.object(client, "http_request", return_value=(200, [{"action":"created","note":"Тест"}])):
+            app._open_task_history(task, self.root)
+            self.pump(lambda: any(isinstance(w, client.tk.Toplevel) and w.title() == "История переходов"
+                                  for w in self.root.winfo_children()))
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        app._toggle_theme()
+        self.assertEqual(win.cget("bg"), p["surface"])
+        win.destroy()
+
     def test_notifications_and_deadline_reminders(self):
         app = self.app
         sent = []
@@ -436,6 +632,40 @@ class ClientTest(unittest.TestCase):
 
 
 class ClientUnitSafetyTest(unittest.TestCase):
+    def test_custom_accent_contrast_preserves_fill_and_legibility(self):
+        for color in ("#2563EB", "#808080", "#D9A441", "#FFFFFF", "#000000", "#5F8DA0", "#F8B4D9"):
+            with self.subTest(color=color):
+                self.assertEqual(client.system_color({"custom_color": color}), color)
+                self.assertGreaterEqual(client.contrast_ratio(color, client.contrast(color)), 4.5)
+                for p in client.THEMES.values():
+                    foreground = client.readable_accent(color, p["surface"])
+                    self.assertGreaterEqual(client.contrast_ratio(foreground, p["surface"]), 4.5)
+
+    def test_config_recovers_invalid_json_and_saves_atomically_without_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "widget_config.json")
+            with patch.object(client, "CONFIG_FILE", path):
+                for invalid in (b"[]", b"42", b"{bad json", b"\xff"):
+                    with open(path, "wb") as file:
+                        file.write(invalid)
+                    self.assertEqual(client.load_config(), client.DEFAULT_CONFIG)
+                cfg = dict(client.DEFAULT_CONFIG, user_login="test-user", session_token="test-token")
+                client.save_config(cfg)
+                with open(path, "rb") as file:
+                    before = file.read()
+                self.assertNotIn(b"test-token", before)
+                self.assertEqual(json.loads(before)["user_login"], "test-user")
+                with patch.object(client.os, "replace", side_effect=OSError("test")):
+                    client.save_config(dict(cfg, user_login="different"))
+                with open(path, "rb") as file:
+                    self.assertEqual(file.read(), before)
+                self.assertFalse(os.path.exists(path + ".tmp"))
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump({"user_login": "old", "session_token": "legacy"}, file)
+                self.assertEqual(client.load_config()["session_token"], "")
+                with open(path, "r", encoding="utf-8") as file:
+                    self.assertNotIn("session_token", json.load(file))
+
     def test_cache_generation_blocks_stale_user_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache_file = os.path.join(tmp, "tasks_cache.json")
