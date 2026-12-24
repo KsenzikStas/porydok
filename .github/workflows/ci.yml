@@ -46,10 +46,19 @@ jobs:
         if: runner.os == 'Linux'
         env:
           PORYADOK_BROWSER_TEST: '1'
+          UI_SCREENSHOT_DIR: ui-screenshots/web
         run: |
           python -m pip install playwright==1.62.0
           python -m playwright install --with-deps chromium --only-shell
           python -B -m unittest -v test_web_browser
+      - name: Save synthetic web UI screenshots
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web-ui-screenshots
+          path: ui-screenshots/web/
+          if-no-files-found: ignore
+          retention-days: 7
 
   windows-build:
     needs: tests

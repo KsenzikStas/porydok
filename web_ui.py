@@ -9,8 +9,10 @@ from web_styles import APP_CSS
 UI_VERSION = "7.2.0"
 THEME_JS = """(function() {
   var t = localStorage.getItem('tw_theme');
-  if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
-  document.documentElement.setAttribute('data-theme', t || 'light');
+  if (t !== 'dark' && t !== 'light') {
+    t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  document.documentElement.setAttribute('data-theme', t);
 })();"""
 
 

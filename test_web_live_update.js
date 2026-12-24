@@ -88,3 +88,40 @@ assert.equal(JSON.stringify(sandbox.reconstructSseTasks(before, wire)), JSON.str
 assert.throws(() => sandbox.reconstructSseTasks(null, wire));
 assert.throws(() => sandbox.reconstructSseTasks(before, {...wire, order:['a','a','c']}));
 console.log('Live-update and delta DOM-double checks passed');
+
+
+// Theme switches modify the root and static toggle controls only, not the DOM.
+const themeStart = source.indexOf('  function themeActionLabel()');
+const themeEnd = source.indexOf('  function toast(', themeStart);
+assert.ok(themeStart >= 0 && themeEnd > themeStart);
+let themeAttr = 'light';
+let persistedTheme = null;
+const button = {
+  title: '', innerHTML: '', ariaLabel: '',
+  setAttribute(name, val) { if (name === 'aria-label') this.ariaLabel = val; },
+  closest(selector) { return selector === '.auth-topbar' ? {} : null; },
+  classList: { contains() { return false; } },
+};
+const themeSandbox = {
+  state: { theme: 'light', modal: { type: 'edit_task' } },
+  I: { moon: '[moon]', sun: '[sun]' },
+  document: {
+    documentElement: { setAttribute(name, val) { assert.equal(name, 'data-theme'); themeAttr = val; } },
+    querySelectorAll(selector) { assert.equal(selector, '[data-action="toggle-theme"]'); return [button]; },
+  },
+  localStorage: { setItem(key, val) { assert.equal(key, 'tw_theme'); persistedTheme = val; } },
+  render() { throw new Error('Theme change must not rebuild form/drawer DOM'); },
+};
+vm.runInNewContext(source.slice(themeStart, themeEnd), themeSandbox);
+const modalIdentity = themeSandbox.state.modal;
+themeSandbox.toggleTheme();
+assert.equal(themeAttr, 'dark');
+assert.equal(persistedTheme, 'dark');
+assert.equal(themeSandbox.state.modal, modalIdentity);
+assert.equal(button.innerHTML, '[sun]<span>Светлая тема</span>');
+assert.equal(button.ariaLabel, 'Переключить на светлую тему');
+themeSandbox.applyTheme('light', false); // from another tab, do not persist again.
+assert.equal(themeAttr, 'light');
+assert.equal(persistedTheme, 'dark');
+assert.equal(button.innerHTML, '[moon]<span>Тёмная тема</span>');
+console.log('Theme no-render, labels and cross-tab persistence DOM-double checks passed');

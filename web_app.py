@@ -87,8 +87,9 @@ APP_JS = r"""(() => {
   // Remove legacy script-readable session tokens after upgrading.
   localStorage.removeItem('tw_token');
   sessionStorage.removeItem('tw_token');
+  const savedTheme = localStorage.getItem('tw_theme');
   const state = {
-    theme: localStorage.getItem('tw_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
+    theme: ['light', 'dark'].includes(savedTheme) ? savedTheme : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
     user: null,
     tasks: [],
     archivedTasks: [],
@@ -348,15 +349,31 @@ APP_JS = r"""(() => {
     setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
   }
 
-  function applyTheme(theme) {
-    state.theme = theme;
-    document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('tw_theme', theme);
+  function themeActionLabel() {
+    return state.theme === 'dark' ? 'Переключить на светлую тему' : 'Переключить на тёмную тему';
+  }
+
+  function themeToggleContent(full = false, iconOnly = false) {
+    const icon = state.theme === 'dark' ? I.sun : I.moon;
+    const label = state.theme === 'dark' ? 'Светлая' : 'Тёмная';
+    return icon + (iconOnly ? '' : `<span>${label}${full ? ' тема' : ''}</span>`);
+  }
+
+  function applyTheme(theme, persist = true) {
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', state.theme);
+    if (persist) localStorage.setItem('tw_theme', state.theme);
+    // CSS tokens update the whole document. Never destroy form contents, file inputs,
+    // keyboard focus or open dialogs merely because the user changes appearance.
+    document.querySelectorAll('[data-action="toggle-theme"]').forEach((button) => {
+      button.setAttribute('aria-label', themeActionLabel());
+      button.title = themeActionLabel();
+      button.innerHTML = themeToggleContent(Boolean(button.closest('.auth-topbar')), button.classList.contains('theme-quick'));
+    });
   }
 
   function toggleTheme() {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
-    render();
   }
 
   // =========================================================================
@@ -1213,9 +1230,8 @@ APP_JS = r"""(() => {
     return `
       <div class="auth-screen">
         <div class="auth-topbar">
-          <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-theme" aria-label="Переключить тему">
-            ${state.theme === 'dark' ? I.sun : I.moon}
-            <span>${state.theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-theme" title="${themeActionLabel()}" aria-label="${themeActionLabel()}">
+            ${themeToggleContent(true)}
           </button>
         </div>
         <main class="auth-card" aria-labelledby="authTitle">
@@ -1881,7 +1897,7 @@ APP_JS = r"""(() => {
           </div>
 
           ${errInfo ? `
-            <div style="padding:14px 16px;border-radius:var(--radius-md);background:var(--danger-bg, rgba(239,68,68,.1));border:1px solid var(--danger, #ef4444);display:flex;flex-direction:column;gap:8px;">
+            <div style="padding:14px 16px;border-radius:var(--radius-md);background:var(--danger-bg);border:1px solid var(--danger-border);display:flex;flex-direction:column;gap:8px;">
               <strong style="color:var(--danger);">Импорт остановлен (ни одна запись в базе не изменена)</strong>
               <div style="font-size:13px;">${esc(errInfo.detail || 'Проверьте документ')}</div>
               ${Array.isArray(errInfo.errors) && errInfo.errors.length ? `
@@ -1912,7 +1928,7 @@ APP_JS = r"""(() => {
                 </div>
               ` : ''}
               ${Array.isArray(pv.conflicts) && pv.conflicts.length ? `
-                <div style="padding:10px 12px;border-radius:8px;background:rgba(239,68,68,.1);border:1px solid var(--danger);font-size:12.5px;">
+                <div style="padding:10px 12px;border-radius:8px;background:var(--danger-bg);border:1px solid var(--danger-border);font-size:12.5px;">
                   <strong style="color:var(--danger);">Обнаружены конфликты — применение заблокировано до устранения:</strong>
                   <ul style="margin:6px 0 0 18px;padding:0;">
                     ${pv.conflicts.map((c) => `<li><b>${esc(c.title || '')}</b> (${esc(c.existing_task_id || ('стр. ' + (c.source_row || '?')))}): ${esc(c.reason || '')}</li>`).join('')}
@@ -2176,7 +2192,7 @@ APP_JS = r"""(() => {
               ${coassignees.length ? `<div style="grid-column:1 / -1;"><div class="meta-item-label">Соисполнители</div><div class="meta-item-val">${esc(coassignees.join(', '))}</div></div>` : ''}
             </div>
 
-            <div class="field" style="background:var(--bg-subtle, rgba(148,163,184,.08));padding:10px 12px;border-radius:10px;">
+            <div class="field" style="background:var(--bg-surface-subtle);border:1px solid var(--border-subtle);padding:12px;border-radius:var(--radius-md);">
               <label class="field-label" for="drawerCompletionRef">Реквизит выполнения (вносит исполнитель: № акта / № дела)</label>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <input id="drawerCompletionRef" type="text" class="input" placeholder="Например: Акт №12 от 18.12.2026 / Дело №4-15" value="${esc(t.completion_ref || '')}" ${t.archived ? 'readonly aria-readonly="true"' : ''} style="flex:1;min-width:160px;">
@@ -2703,8 +2719,8 @@ APP_JS = r"""(() => {
               </div>
             </div>
             <div class="sidebar-footer-actions">
-              <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-theme" title="Переключить тему">
-                ${state.theme === 'dark' ? I.sun : I.moon}<span>${state.theme === 'dark' ? 'Светлая' : 'Тёмная'}</span>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-theme" title="${themeActionLabel()}" aria-label="${themeActionLabel()}">
+                ${themeToggleContent()}
               </button>
               <button type="button" class="btn btn-ghost btn-sm" data-action="logout" title="Выйти из аккаунта">
                 ${I.logout}<span>Выйти</span>
@@ -2728,8 +2744,9 @@ APP_JS = r"""(() => {
             </div>
 
             <div class="topbar-actions">
+              <button type="button" class="btn btn-ghost btn-icon theme-quick" data-action="toggle-theme" title="${themeActionLabel()}" aria-label="${themeActionLabel()}">${themeToggleContent(false, true)}</button>
               <button type="button" class="btn btn-ghost btn-icon" data-action="refresh" title="Обновить данные" aria-label="Обновить данные">${I.refresh}</button>
-              <button type="button" class="btn btn-primary" data-action="open-new-task">
+              <button type="button" class="btn btn-primary" data-action="open-new-task" aria-label="Новое поручение">
                 ${I.plus}<span class="btn-label-hide">Новое поручение</span>
               </button>
             </div>
@@ -2780,6 +2797,7 @@ APP_JS = r"""(() => {
           const showing = passInput.type === 'text';
           passInput.type = showing ? 'password' : 'text';
           togglePass.innerHTML = showing ? I.eye : I.eyeOff;
+          togglePass.setAttribute('aria-label', showing ? 'Показать пароль' : 'Скрыть пароль');
         });
       }
     }
@@ -3313,6 +3331,7 @@ APP_JS = r"""(() => {
   // accounts or logs out; guarded authenticated requests also prevent stale writes.
   window.addEventListener('storage', (ev) => {
     if (ev.key === 'tw_session_change') location.reload();
+    else if (ev.key === 'tw_theme' && ['light', 'dark'].includes(ev.newValue)) applyTheme(ev.newValue, false);
   });
   initSession();
 })();

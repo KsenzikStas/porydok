@@ -972,17 +972,21 @@ class ScrollableFrame(tk.Frame):
 #  Форма входа и настроек (работает и как самостоятельное окно, и как диалог)
 # =========================================================================
 def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
-    win.configure(bg="#FFFFFF")
+    p = THEMES.get(cfg.get("theme"), THEMES["light"])
+    surf, alt, ink, muted = p["surface"], p["surface_alt"], p["ink"], p["muted"]
+    accent = system_color(cfg)
+    win.configure(bg=surf)
+    apply_win11_dark_titlebar(win, p is THEMES["dark"])
+    configure_ttk_theme(win, p, accent)
     if os.path.exists(ICON_FILE):
         try:
             win.iconbitmap(ICON_FILE)
         except Exception:
             pass
 
-    wrap = tk.Frame(win, bg="#FFFFFF", padx=18, pady=16)
+    wrap = tk.Frame(win, bg=surf, padx=18, pady=16)
     wrap.pack(fill="both", expand=True)
 
-    accent = system_color(cfg)
     tk.Label(wrap, text=f"  {APP_NAME}", bg=accent, fg=contrast(accent),
              anchor="w", padx=8, pady=14, font=FONT_HEADER).grid(
                  row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
@@ -998,25 +1002,25 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
     ]
     entries = []
     for idx, (label, var, show) in enumerate(rows, start=1):
-        tk.Label(wrap, text=label, bg="#FFFFFF", fg="#111827", font=FONT_MAIN).grid(
+        tk.Label(wrap, text=label, bg=surf, fg=ink, font=FONT_MAIN).grid(
             row=idx, column=0, sticky="w", pady=6, padx=(0, 10)
         )
-        e = tk.Entry(wrap, textvariable=var, font=FONT_MAIN, width=26, show=show, relief="solid", bd=1)
-        e.grid(row=idx, column=1, sticky="ew", pady=6)
+        e = tk.Entry(wrap, textvariable=var, font=FONT_MAIN, width=26, show=show, relief="flat", bd=0, bg=alt, fg=ink)
+        e.grid(row=idx, column=1, sticky="ew", pady=6, ipady=5)
         entries.append(e)
 
     tk.Checkbutton(
         wrap,
         text="Запомнить имя пользователя (не пароль)",
         variable=remember_var,
-        bg="#FFFFFF", fg="#374151", font=FONT_SMALL, activebackground="#FFFFFF",
+        bg=surf, fg=muted, font=FONT_SMALL, activebackground=surf,
     ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 12))
 
     submit_default_txt = "Сохранить" if isinstance(win, tk.Toplevel) else "Открыть задачи"
     state = {"busy": False, "cancelled": False, "after_id": None}
     login_q: queue.Queue = queue.Queue()
 
-    btn_row = tk.Frame(wrap, bg="#FFFFFF")
+    btn_row = tk.Frame(wrap, bg=surf)
     btn_row.grid(row=5, column=0, columnspan=2, sticky="e")
 
     def on_cancel():
@@ -1034,7 +1038,7 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
             pass
 
     cancel_btn = tk.Button(
-        btn_row, text="Отмена", font=FONT_MAIN, bg="#F3F4F6", fg="#111827",
+        btn_row, text="Отмена", font=FONT_MAIN, bg=p["hover"], fg=ink,
         relief="flat", padx=14, pady=5, command=on_cancel, cursor="hand2",
     )
     cancel_btn.pack(side="right", padx=(8, 0))
@@ -1129,6 +1133,7 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
         threading.Thread(target=worker, daemon=True).start()
         state["after_id"] = win.after(25, poll_result)
 
+    theme_controls(win, p, accent)
     submit_btn.configure(command=do_save)
     win.protocol("WM_DELETE_WINDOW", on_cancel)
     win.bind("<Return>", lambda _e: do_save())
@@ -1291,6 +1296,8 @@ class AddTaskDialog(tk.Toplevel):
             relief="flat", padx=16, pady=5, cursor="hand2", command=self._submit,
         ).pack(side="right")
 
+        configure_ttk_theme(self, p, accent)
+        theme_controls(self, p, accent)
         fields[0][1].focus_set()
 
     def _submit(self):
@@ -1344,6 +1351,7 @@ def _attach_tooltip(widget: tk.Widget, text: str, pal: Dict[str, Any]):
     def show(_e=None):
         if tip["win"] is not None or not widget.winfo_exists():
             return
+        themed = getattr(widget, "_poryadok_palette", pal)
         w = tk.Toplevel(widget)
         w.wm_overrideredirect(True)
         try:
@@ -1354,7 +1362,7 @@ def _attach_tooltip(widget: tk.Widget, text: str, pal: Dict[str, Any]):
         y = widget.winfo_rooty() + widget.winfo_height() + 4
         w.wm_geometry(f"+{x}+{y}")
         tk.Label(
-            w, text=safe_tk_text(text), bg=pal["surface_alt"], fg=pal["ink"],
+            w, text=safe_tk_text(text), bg=themed["surface_alt"], fg=themed["ink"],
             font=("Segoe UI", 8), padx=7, pady=3, relief="solid", bd=1,
         ).pack()
         tip["win"] = w
@@ -1524,7 +1532,9 @@ class TaskQuestionsDialog(tk.Toplevel):
         self.scroll = ScrollableFrame(self, bg=p["bg"])
         self.scroll.pack(side="top", fill="both", expand=True, padx=14, pady=6)
 
+        configure_ttk_theme(self, p, accent)
         self.update_task(task)
+        theme_controls(self, p, accent)
         self.entry.focus_set()
 
     def _save_ref(self):
@@ -1717,6 +1727,8 @@ class TaskQuestionsDialog(tk.Toplevel):
                     bg=qbg, fg=ink, font=FONT_MAIN, wraplength=440, justify="left", anchor="w",
                 ).pack(fill="x", pady=(2, 0))
 
+        for area in (self.action_bar, self.att_list, self.scroll.inner):
+            theme_controls(area, p, self.accent)
         self.scroll.update_idletasks()
         self.scroll.canvas.yview_moveto(1.0)
 
@@ -1733,8 +1745,13 @@ class TaskQuestionsDialog(tk.Toplevel):
 #  Главный виджет Windows 10/11
 # =========================================================================
 def system_color(cfg):
-    if cfg.get("custom_color"):
-        return cfg["custom_color"]
+    custom = cfg.get("custom_color")
+    if isinstance(custom, str) and len(custom) == 7 and custom.startswith("#"):
+        try:
+            int(custom[1:], 16)
+            return custom
+        except ValueError:
+            pass
     if sys.platform == "win32":
         try:
             import winreg
@@ -1749,11 +1766,150 @@ def system_color(cfg):
     return "#2563EB"
 
 
+def relative_luminance(color):
+    rgb = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
+    return sum(w * (x / 12.92 if x <= .04045 else ((x + .055) / 1.055) ** 2.4)
+               for w, x in zip((.2126, .7152, .0722), rgb))
+
+
+def contrast_ratio(first, second):
+    a, b = sorted((relative_luminance(first), relative_luminance(second)))
+    return (b + .05) / (a + .05)
+
+
 def contrast(color):
-    rgb = [int(color[i:i+2], 16)/255 for i in (1, 3, 5)]
-    light = sum(w * (x/12.92 if x <= .04045 else ((x+.055)/1.055)**2.4)
-                for w, x in zip((.2126, .7152, .0722), rgb))
-    return "#101820" if light > .42 else "#FFFFFF"
+    # Pick the stronger foreground, with actual WCAG luminance rather than
+    # a fixed midpoint. Pure black is only needed for a narrow mid-tone range.
+    preferred = max(("#101820", "#FFFFFF"), key=lambda fg: contrast_ratio(fg, color))
+    return preferred if contrast_ratio(preferred, color) >= 4.5 else "#000000"
+
+
+def readable_accent(accent, background):
+    """Keep the original hue for small labels/icons if it already contrasts."""
+    if contrast_ratio(accent, background) >= 4.5:
+        return accent
+    target = max(("#000000", "#FFFFFF"), key=lambda fg: contrast_ratio(fg, background))
+    rgb, dest = _hex_rgb(accent), _hex_rgb(target)
+    for step in range(1, 21):
+        color = "#" + "".join(f"{round(src + (end - src) * step / 20):02x}" for src, end in zip(rgb, dest))
+        if contrast_ratio(color, background) >= 4.5:
+            return color
+    return target
+
+
+def configure_ttk_theme(root, p, accent):
+    """ttk widgets use a single controllable theme, including readonly combos."""
+    style = ttk.Style(root)
+    if "clam" in style.theme_names() and style.theme_use() != "clam":
+        style.theme_use("clam")
+    ink, alt, hov, brd, muted = p["ink"], p["surface_alt"], p["hover"], p["border"], p["muted"]
+    active_ink = contrast(accent)
+    style.configure("TCombobox", fieldbackground=alt, background=hov,
+                    foreground=ink, arrowcolor=muted, bordercolor=brd,
+                    lightcolor=brd, darkcolor=brd, padding=4,
+                    selectbackground=accent, selectforeground=active_ink)
+    style.map("TCombobox",
+              fieldbackground=[("disabled", p["bg"]), ("readonly", alt), ("!disabled", alt)],
+              foreground=[("disabled", p["disabled_fg"]), ("readonly", ink), ("!disabled", ink)],
+              background=[("active", brd), ("readonly", hov)],
+              bordercolor=[("focus", readable_accent(accent, alt))],
+              selectbackground=[("!disabled", accent)], selectforeground=[("!disabled", active_ink)])
+    for name in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        style.configure(name, background=brd, troughcolor=p["surface"], bordercolor=p["surface"],
+                        lightcolor=brd, darkcolor=brd, arrowcolor=muted, relief="flat", gripcount=0,
+                        borderwidth=0)
+        style.map(name, background=[("active", muted), ("pressed", accent)])
+    # Tk combobox's dropdown is a classic Listbox, not part of ttk's style map.
+    for name, value in (("background", p["surface"]), ("foreground", ink),
+                        ("selectBackground", accent), ("selectForeground", active_ink)):
+        root.option_add("*TCombobox*Listbox." + name, value)
+    return style
+
+
+def theme_controls(widget, p, accent, *, include_toplevels=True):
+    """Give native controls coherent focus, hover, selection and disabled states."""
+    focus = readable_accent(accent, p["surface"])
+    if isinstance(widget, tk.Menu):
+        widget.configure(bg=p["surface"], fg=p["ink"], activebackground=accent,
+                         activeforeground=contrast(accent), disabledforeground=p["disabled_fg"],
+                         selectcolor=focus, bd=1, relief="solid")
+    elif isinstance(widget, (tk.Button, tk.Menubutton, tk.Checkbutton, tk.Radiobutton)):
+        widget._poryadok_palette = p
+        bg = str(widget.cget("bg"))
+        primary = bg.lower() == accent.lower() and str(widget.cget("fg")).lower() == contrast(accent).lower()
+        # Opaque vector icons have antialiasing already blended into their background.
+        has_image = bool(widget.cget("image"))
+        active_bg = _shade_hex(accent, .85) if primary else (bg if has_image else p["hover"])
+        active_fg = contrast(active_bg) if primary else p["ink"]
+        widget.configure(activebackground=active_bg, activeforeground=active_fg,
+                         disabledforeground=contrast(bg) if primary else p["disabled_fg"],
+                         highlightbackground=bg, highlightcolor=focus, highlightthickness=1,
+                         takefocus=True)
+        if isinstance(widget, (tk.Checkbutton, tk.Radiobutton)):
+            widget.configure(selectcolor=p["surface_alt"])
+    elif isinstance(widget, ttk.Combobox):
+        # Refresh an already-created popdown too (the option DB is only initial).
+        try:
+            pop = widget.tk.call("ttk::combobox::PopdownWindow", str(widget))
+            widget.tk.call(pop + ".f.l", "configure", "-background", p["surface"],
+                           "-foreground", p["ink"], "-selectbackground", accent,
+                           "-selectforeground", contrast(accent))
+        except tk.TclError:
+            pass
+    elif isinstance(widget, (tk.Entry, tk.Text, tk.Listbox)):
+        options = dict(selectbackground=accent, selectforeground=contrast(accent),
+                       highlightbackground=p["border"], highlightcolor=focus, highlightthickness=1)
+        if isinstance(widget, tk.Entry):
+            options.update(disabledbackground=p["bg"], readonlybackground=p["surface_alt"],
+                           disabledforeground=p["disabled_fg"], insertbackground=p["ink"])
+        elif isinstance(widget, tk.Text):
+            options["insertbackground"] = p["ink"]
+        widget.configure(**options)
+    elif isinstance(widget, tk.Scale):
+        widget.configure(activebackground=accent, highlightbackground=p["surface"], highlightcolor=focus,
+                         troughcolor=p["trough"], takefocus=True, highlightthickness=1)
+    for child in widget.winfo_children():
+        if isinstance(child, tk.Toplevel) and not include_toplevels:
+            continue
+        theme_controls(child, p, accent, include_toplevels=include_toplevels)
+
+
+def recolor_dialog(win, old, new, accent, *, old_accent=None):
+    """Recolour existing widgets in place: drafts, focus and scroll stay intact."""
+    color_map = {}
+    for key in ("bg", "surface", "surface_alt", "hover", "border", "trough", "ink", "muted", "icon",
+                "unread_bg", "unread_fg", "disabled_fg", "over_fg", "done_fg"):
+        color_map.setdefault(old[key].lower(), new[key])
+    for key in ("pill_bg", "state_fg", "tint", "edge"):
+        for role, value in old[key].items():
+            color_map.setdefault(value.lower(), new[key][role])
+    def recolor(widget):
+        opts = {}
+        primary = False
+        if old_accent and isinstance(widget, (tk.Button, tk.Menubutton, tk.Label)) and "bg" in widget.keys():
+            if (str(widget.cget("bg")).lower() == old_accent.lower()
+                    and str(widget.cget("fg")).lower() == contrast(old_accent).lower()):
+                primary = True
+                opts.update(bg=accent, fg=contrast(accent))
+        for option in ("background", "foreground", "highlightbackground", "highlightcolor",
+                       "insertbackground", "troughcolor"):
+            if option in widget.keys() and not (primary and option in ("background", "foreground")):
+                key = str(widget.cget(option)).lower()
+                if key in color_map:
+                    opts[option] = color_map[key]
+        if opts:
+            widget.configure(**opts)
+        if isinstance(widget, tk.Toplevel):
+            apply_win11_dark_titlebar(widget, new is THEMES["dark"])
+            if isinstance(widget, TaskQuestionsDialog):
+                widget.theme = "dark" if new is THEMES["dark"] else "light"
+                widget.pal = new
+                widget.accent = accent
+                widget.accent_ink = contrast(accent)
+        for child in widget.winfo_children():
+            recolor(child)
+    recolor(win)
+    theme_controls(win, new, accent)
 
 
 def rounded_panel(parent, background, padding=(11, 8), radius=14, border=None, outer_edge=None):
@@ -1870,7 +2026,9 @@ class CircleFab(tk.Label):
     """Сглаженная круглая акцентная кнопка '+' для нижней панели."""
 
     def __init__(self, parent, command, color, ink, size=50):
-        super().__init__(parent, bg=parent["bg"], bd=0, highlightthickness=0, cursor="hand2")
+        super().__init__(parent, bg=parent["bg"], bd=0, highlightthickness=1,
+                         highlightbackground=parent["bg"], highlightcolor=color,
+                         takefocus=True, cursor="hand2")
         self._command = command
         self._color = color
         self._ink = ink
@@ -1882,6 +2040,8 @@ class CircleFab(tk.Label):
         self._img_disabled = None
         self._rebuild_images()
         self.bind("<Button-1>", self._on_click)
+        self.bind("<Return>", self._on_click)
+        self.bind("<space>", self._on_click)
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
 
@@ -1892,8 +2052,10 @@ class CircleFab(tk.Label):
     def _rebuild_images(self):
         bg = self._bg_hex()
         self._img_normal = _render_fab_image(self._size, bg, self._color, self._ink)
-        self._img_hover = _render_fab_image(self._size, bg, _shade_hex(self._color, 0.88), self._ink)
-        self._img_disabled = _render_fab_image(self._size, bg, "#A8B8CC", "#FFFFFF")
+        hover = _shade_hex(self._color, 0.88)
+        self._img_hover = _render_fab_image(self._size, bg, hover, contrast(hover))
+        disabled = "#64748B"
+        self._img_disabled = _render_fab_image(self._size, bg, disabled, contrast(disabled))
         self._apply_image()
 
     def _apply_image(self):
@@ -1905,7 +2067,8 @@ class CircleFab(tk.Label):
         self._rebuild_images()
 
     def set_bg(self, bg_hex):
-        super().configure(bg=bg_hex)
+        super().configure(bg=bg_hex, highlightbackground=bg_hex,
+                          highlightcolor=readable_accent(self._color, bg_hex))
         self._rebuild_images()
 
     def _on_enter(self, _e=None):
@@ -2044,28 +2207,34 @@ class AlphaSlider(tk.Canvas):
 
 THEMES = {
     "light": {
-        "bg": "#F4F6FB",
+        "bg": "#F1F5F9",
         "surface": "#FFFFFF",
         "surface_alt": "#F8FAFC",
-        "hover": "#F1F5F9",
-        "border": "#E2E8F0",
+        "hover": "#E9EFF6",
+        "border": "#D9E2ED",
         "trough": "#CBD5E1",
         "ink": "#0F172A",
-        "muted": "#64748B",
+        "muted": "#52637A",
         "icon": "#334155",
         "progress": "#10B981",
-        "progress_bg": "#E2E8F0",
-        "kpi": ("#0F172A", "#0284C7", "#7C3AED", "#E11D48"),
-        "over_fg": "#E11D48",
-        "done_fg": "#059669",
+        "progress_bg": "#D9E2ED",
+        "online": "#047857",
+        "offline": "#BE123C",
+        "connecting": "#92400E",
+        "unread_bg": "#FCE7EA",
+        "unread_fg": "#9F1239",
+        "disabled_fg": "#52637A",
+        "kpi": ("#0F172A", "#0369A1", "#6D28D9", "#BE123C"),
+        "over_fg": "#BE123C",
+        "done_fg": "#047857",
         "state_fg": {
-            "Принято": "#059669",
-            "Выполнено": "#059669",
-            "На проверке": "#7C3AED",
-            "На доработке": "#D97706",
-            "Просрочено": "#E11D48",
-            "В работе": "#0284C7",
-            "Новое": "#2563EB",
+            "Принято": "#047857",
+            "Выполнено": "#047857",
+            "На проверке": "#6D28D9",
+            "На доработке": "#92400E",
+            "Просрочено": "#BE123C",
+            "В работе": "#0369A1",
+            "Новое": "#1D4ED8",
         },
         "tint": {
             "Просрочено": "#FFF5F7",
@@ -2080,7 +2249,7 @@ THEMES = {
             "Просрочено": "#FECDD3",
             "В работе": "#BAE6FD",
             "На проверке": "#DDD6FE",
-            "Новое": "#E2E8F0",
+            "Новое": "#D9E2ED",
             "Принято": "#D1FAE5",
             "Выполнено": "#D1FAE5",
             "На доработке": "#FDE68A",
@@ -2096,18 +2265,24 @@ THEMES = {
         },
     },
     "dark": {
-        "bg": "#0F141E",
-        "surface": "#171E2C",
-        "surface_alt": "#1C2536",
-        "hover": "#232E42",
-        "border": "#263247",
-        "trough": "#2A364B",
-        "ink": "#F1F5F9",
-        "muted": "#94A3B8",
+        "bg": "#101722",
+        "surface": "#192333",
+        "surface_alt": "#202C3E",
+        "hover": "#2B3A50",
+        "border": "#34455E",
+        "trough": "#3B4D65",
+        "ink": "#E9EFF6",
+        "muted": "#A3B3C9",
         "icon": "#CBD5E1",
         "progress": "#10B981",
-        "progress_bg": "#232E42",
-        "kpi": ("#F1F5F9", "#38BDF8", "#C084FC", "#FB7185"),
+        "progress_bg": "#2B3A50",
+        "online": "#34D399",
+        "offline": "#FB7185",
+        "connecting": "#FBBF24",
+        "unread_bg": "#3B2030",
+        "unread_fg": "#FDA4AF",
+        "disabled_fg": "#A3B3C9",
+        "kpi": ("#E9EFF6", "#38BDF8", "#C084FC", "#FB7185"),
         "over_fg": "#FB7185",
         "done_fg": "#34D399",
         "state_fg": {
@@ -2121,18 +2296,18 @@ THEMES = {
         },
         "tint": {
             "Просрочено": "#231520",
-            "В работе": "#171E2C",
-            "На проверке": "#171E2C",
-            "Новое": "#171E2C",
-            "Принято": "#141A26",
-            "Выполнено": "#141A26",
+            "В работе": "#192333",
+            "На проверке": "#192333",
+            "Новое": "#192333",
+            "Принято": "#172130",
+            "Выполнено": "#172130",
             "На доработке": "#231E15",
         },
         "edge": {
             "Просрочено": "#5C2234",
             "В работе": "#1E4566",
             "На проверке": "#412A6E",
-            "Новое": "#263247",
+            "Новое": "#34455E",
             "Принято": "#1A473B",
             "Выполнено": "#1A473B",
             "На доработке": "#5C4219",
@@ -2260,6 +2435,7 @@ def _render_circle_glyph(name: str, color: str, bg_hex: str, scale: float = 1.0)
     img = tk.PhotoImage(width=size, height=size)
     bg_r, bg_g, bg_b = _hex_rgb(bg_hex)
     fg_r, fg_g, fg_b = _hex_rgb(color)
+    chk_r, chk_g, chk_b = _hex_rgb(contrast(color))
     c = (size - 1) / 2.0
     r_out = (9.0 if name in ("ring", "checked") else 7.8) * scale
     r_in = r_out - (1.7 if name in ("ring", "checked") else 1.6) * scale
@@ -2293,9 +2469,9 @@ def _render_circle_glyph(name: str, color: str, bg_hex: str, scale: float = 1.0)
                 dp = d_chk / k
                 if dp < 0.5:
                     ca = 1.0 if dp <= -0.5 else max(0.0, min(1.0, 0.5 - dp))
-                    r = r * (1.0 - ca) + 255.0 * ca
-                    g = g * (1.0 - ca) + 255.0 * ca
-                    b = b * (1.0 - ca) + 255.0 * ca
+                    r = r * (1.0 - ca) + chk_r * ca
+                    g = g * (1.0 - ca) + chk_g * ca
+                    b = b * (1.0 - ca) + chk_b * ca
             row.append(f"#{int(r + 0.5):02x}{int(g + 0.5):02x}{int(b + 0.5):02x}")
         rows.append("{" + " ".join(row) + "}")
     img.put(" ".join(rows))
@@ -2307,6 +2483,17 @@ def glyph(name, color=MUTED, bg=BG, scale: float = 1.0):
         return _render_circle_glyph(name, color, bg, scale=scale)
     base = 16 if name == "chat" else 20
     size = max(14, int(round(base * scale)))
+    if name == "sun":
+        rays = [(10, 1.4, 10, 3.8), (10, 16.2, 10, 18.6),
+                (1.4, 10, 3.8, 10), (16.2, 10, 18.6, 10),
+                (4, 4, 5.7, 5.7), (14.3, 14.3, 16, 16),
+                (4, 16, 5.7, 14.3), (14.3, 5.7, 16, 4)]
+        return _render_aa_icon(size, bg, color, rays, circles=[(10, 10, 4.2)], stroke_r=.8)
+    if name == "moon":
+        points = [(12, 2.5), (7.5, 3.4), (4.1, 6.5), (2.9, 10.8), (4.7, 15),
+                  (8.5, 17.4), (13.1, 17.1), (16.5, 14.3), (17.7, 10.7),
+                  (14.5, 12.2), (10.4, 11.6), (8.8, 8.3), (9.5, 4.9), (12, 2.5)]
+        return _render_aa_icon(size, bg, color, [(x, y, u, v) for (x,y),(u,v) in zip(points,points[1:])], stroke_r=.8)
     if name == "menu":
         return _render_aa_icon(size, bg, color, [(2.5, 5.0, 17.5, 5.0), (2.5, 10.0, 17.5, 10.0), (2.5, 15.0, 17.5, 15.0)], stroke_r=0.95)
     if name == "tasks":
@@ -2417,7 +2604,7 @@ class DesktopTaskWidget:
 
         self.root.title(APP_NAME)
         self._restore_geometry()
-        self.root.configure(bg=BG)
+        self.root.configure(bg=self.pal["bg"])
         self.root.bind("<Configure>", self._resize_window)
         self.root.bind("<Control-MouseWheel>", self._wheel_alpha)
         self.root.bind("<F6>", lambda e: self._toggle_mode())
@@ -2482,7 +2669,7 @@ class DesktopTaskWidget:
         return {"Authorization": f"Bearer {token}"} if token else {}
 
     def _build_ui(self):
-        self.container = tk.Frame(self.root, bg=BG, padx=14, pady=8)
+        self.container = tk.Frame(self.root, bg=self.pal["bg"], padx=16, pady=10)
         self.container.pack(fill="both", expand=True)
         self.header = header = tk.Frame(self.container, bg=BG, padx=2, pady=2)
         header.pack(fill="x")
@@ -2496,9 +2683,10 @@ class DesktopTaskWidget:
         self.menu_btn.configure(menu=self.menu)
         self.root.bind("<F10>", lambda e: self.menu.tk_popup(
             self.menu_btn.winfo_rootx(), self.menu_btn.winfo_rooty() + self.menu_btn.winfo_height()))
-        self.brand_lbl = tk.Label(header, text=APP_NAME, font=("Segoe UI", 11, "bold"), fg=INK, bg=BG)
+        self.brand_lbl = tk.Label(header, text=APP_NAME, font=("Segoe UI", 12, "bold"), fg=INK, bg=BG)
         self.brand_lbl.pack(side="left", padx=(6, 4))
-        self.net_dot = tk.Label(header, text="●", fg="#BF8333", bg=BG, font=("Segoe UI", 8))
+        self._net_state = "connecting"
+        self.net_dot = tk.Label(header, text="●", fg=self.pal[self._net_state], bg=BG, font=("Segoe UI", 8))
         self.net_dot.pack(side="left")
         for label, action in (("Внешний вид", self._appearance), ("Подключение", self._open_settings),
                               ("Импорт Word", self._import_word_file), ("Отчёт (Word / CSV)…", self._open_report_dialog),
@@ -2532,14 +2720,16 @@ class DesktopTaskWidget:
             self.header_btns.append((name, btn))
             if name == "dots":
                 self.more = btn
-        self.theme_btn = tk.Button(header, text="☾" if self.theme == "light" else "☀", command=self._toggle_theme,
+        self._theme_icon = glyph("moon" if self.theme == "light" else "sun", self.pal["icon"], self.pal["bg"], scale=self.dpi_scale)
+        self.theme_btn = tk.Button(header, image=self._theme_icon, command=self._toggle_theme,
                                    bg=BG, fg=INK, activebackground="#E2E8F0", font=("Segoe UI", 11),
                                    relief="flat", cursor="hand2", bd=0, highlightthickness=0, padx=4)
         self.theme_btn.pack(side="right", padx=(2, 4))
+        _attach_tooltip(self.theme_btn, "Переключить тему", self.pal)
         self.user_lbl = tk.Label(header, bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w", width=1)
         self.user_lbl.pack(side="left", fill="x", expand=True, padx=(4, 0))
         self.heading_bar = heading = tk.Frame(self.container, bg=BG)
-        heading.pack(fill="x", pady=(4, 4))
+        heading.pack(fill="x", pady=(8, 6))
         self.section = tk.Label(heading, bg=BG, fg=INK, font=("Segoe UI", 18, "bold"))
         self.section.pack(side="left")
         self.header_title = tk.Label(heading, bg=BG, fg=MUTED, font=("Segoe UI", 10))
@@ -2547,7 +2737,7 @@ class DesktopTaskWidget:
         self.summary = tk.Frame(self.container, bg=BG)
         self.summary.pack(fill="x", pady=(0, 6))
 
-        self.status_lbl = tk.Label(self.container, text="Подключение...", bg=BG, fg="#7488A0", font=("Segoe UI", 8))
+        self.status_lbl = tk.Label(self.container, text="Подключение...", bg=BG, fg=self.pal["muted"], font=("Segoe UI", 9))
         self.status_lbl.pack(side="bottom", fill="x", pady=(2, 0))
 
         self.nav_outer, self.nav_bottom = rounded_panel(self.container, BG, padding=(12, 6), radius=24,
@@ -2878,14 +3068,18 @@ class DesktopTaskWidget:
         accent = system_color(self.cfg)
         if self.accent == accent:
             return
+        old_accent = self.accent
         self.accent, self.ink = accent, contrast(accent)
-        self.icons_active = {k: glyph(k, accent, self.pal["surface"], scale=self.dpi_scale) for k in self.nav_keys}
+        self.icons_active = {k: glyph(k, readable_accent(accent, self.pal["surface"]), self.pal["surface"], scale=self.dpi_scale) for k in self.nav_keys}
         self.slider.set_color(accent)
         self.fab.set_colors(accent, self.ink)
         self._update_nav_style()
         ttk.Style().map("Tasks.Treeview", background=[("selected", accent)], foreground=[("selected", self.ink)])
         if self.current_tab:
             self._render_calendar()
+        configure_ttk_theme(self.root, self.pal, self.accent)
+        theme_controls(self.root, self.pal, self.accent, include_toplevels=False)
+        self._recolor_open_windows(self.pal, old_accent)
 
     def _toggle_theme(self):
         self.theme = "dark" if self.theme == "light" else "light"
@@ -2894,6 +3088,7 @@ class DesktopTaskWidget:
         self._apply_theme()
 
     def _apply_theme(self, initial: bool = False):
+        old = self.pal
         self.theme = "dark" if self.cfg.get("theme") == "dark" else "light"
         self.density = "compact" if self.cfg.get("density") == "compact" else "comfortable"
         p = self.pal = THEMES[self.theme]
@@ -2905,7 +3100,7 @@ class DesktopTaskWidget:
         # Rebuild icons for current background/surface at native DPI
         self.icons = {k: glyph(k, muted, bg if k in ("search", "pin", "dots", "alpha") else surf, scale=self.dpi_scale)
                       for k in ("tasks", "calendar", "table", "search", "pin", "dots", "chat", "alpha")}
-        self.icons_active = {k: glyph(k, self.accent, surf, scale=self.dpi_scale) for k in self.nav_keys}
+        self.icons_active = {k: glyph(k, readable_accent(self.accent, surf), surf, scale=self.dpi_scale) for k in self.nav_keys}
         self.rings.clear()
 
         # Update hamburger icon color (anti-aliased at native DPI)
@@ -2920,13 +3115,14 @@ class DesktopTaskWidget:
                         (self.user_lbl, muted), (self.status_lbl, muted), (self.alpha_text, muted),
                         (self.alpha_value, ink)):
             lbl.configure(bg=bg, fg=fg)
-        self.net_dot.configure(bg=bg)
+        self.net_dot.configure(bg=bg, fg=p[self._net_state])
         self.alpha_icon_lbl.configure(bg=bg, image=self.icons["alpha"])
         self.filter_lbl.configure(bg=bg, fg=ink, activebackground=hov)
 
         for name, btn in self.header_btns:
             btn.configure(image=self.icons[name], bg=bg, activebackground=hov)
-        self.theme_btn.configure(text="☾" if self.theme == "light" else "☀", bg=bg, fg=ink, activebackground=hov)
+        self._theme_icon = glyph("moon" if self.theme == "light" else "sun", p["icon"], bg, scale=self.dpi_scale)
+        self.theme_btn.configure(image=self._theme_icon, bg=bg, fg=ink, activebackground=hov)
 
         # Search bar
         self.search_bar.configure(bg=surf)
@@ -2949,9 +3145,7 @@ class DesktopTaskWidget:
         for b in self.table_action_btns:
             b.configure(bg=hov, fg=ink, activebackground=brd)
         self.table_picker.configure(bg=surf, fg=ink, activebackground=hov)
-        style = ttk.Style()
-        if "clam" in style.theme_names() and style.theme_use() != "clam":
-            style.theme_use("clam")
+        style = configure_ttk_theme(self.root, p, self.accent)
         style.configure(
             "Tasks.Treeview",
             rowheight=dens["row_h"],
@@ -2978,30 +3172,6 @@ class DesktopTaskWidget:
             foreground=[("active", ink)],
         )
         style.map("Tasks.Treeview", background=[("selected", self.accent)], foreground=[("selected", self.ink)])
-        for sb_style in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
-            style.configure(
-                sb_style,
-                background=brd,
-                troughcolor=surf,
-                bordercolor=surf,
-                lightcolor=brd,
-                darkcolor=brd,
-                arrowcolor=muted,
-                relief="flat",
-                gripcount=0,
-                borderwidth=0,
-            )
-            style.map(sb_style, background=[("active", muted), ("pressed", self.accent)])
-        style.configure(
-            "TCombobox",
-            fieldbackground=alt,
-            background=hov,
-            foreground=ink,
-            arrowcolor=muted,
-            bordercolor=brd,
-            lightcolor=brd,
-            darkcolor=brd,
-        )
         self.table.tag_configure("odd", background=alt)
         self.table.tag_configure("even", background=surf)
         self.table.tag_configure("over", foreground=p["over_fg"])
@@ -3014,6 +3184,7 @@ class DesktopTaskWidget:
         self._update_nav_style()
 
         if not initial:
+            self._recolor_open_windows(old)
             apply_win11_dark_titlebar(self.root, self.theme == "dark")
             # Force full rebuild of summary & cards with new palette/density
             self.summary_key = None
@@ -3021,6 +3192,21 @@ class DesktopTaskWidget:
                 card.destroy()
             self.cards.clear()
             self._refresh_all()
+        theme_controls(self.root, p, self.accent, include_toplevels=False)
+
+    def _recolor_open_windows(self, old, old_accent=None):
+        def visit(w):
+            for child in w.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    recolor_dialog(child, old, self.pal, self.accent,
+                                   old_accent=old_accent or self.accent)
+                else:
+                    visit(child)
+        visit(self.root)
+
+    def _finish_dialog_theme(self, win):
+        apply_win11_dark_titlebar(win, self.theme == "dark")
+        theme_controls(win, self.pal, self.accent)
 
     def _appearance(self):
         from tkinter import colorchooser
@@ -3119,6 +3305,7 @@ class DesktopTaskWidget:
         win.protocol("WM_DELETE_WINDOW", lambda: finish(False))
         win.grab_set()
         try:
+            self._finish_dialog_theme(win)
             self.root.wait_window(win)
         finally:
             self._modal_open = False
@@ -3185,7 +3372,8 @@ class DesktopTaskWidget:
             except queue.Empty:
                 break
             if item[0] == "status":
-                self.net_dot.configure(fg="#10B981" if item[1] else "#EF4444")
+                self._net_state = "online" if item[1] else "offline"
+                self.net_dot.configure(fg=self.pal[self._net_state])
                 self.status_lbl.configure(text=safe_tk_text(item[2]))
             else:
                 latest = item[1]
@@ -3558,6 +3746,7 @@ class DesktopTaskWidget:
         tk.Button(btns, text="Отмена", bg=p["hover"], fg=ink, relief="flat", font=FONT_SMALL, padx=12, pady=6, cursor="hand2", command=win.destroy).pack(side="right", padx=(8, 0))
         tk.Button(btns, text="Обновить план (предпросмотр)…", bg=alt, fg=ink, relief="solid", bd=1, font=FONT_SMALL_BOLD, padx=12, pady=6, cursor="hand2", command=run_preview).pack(side="right", padx=(8, 0))
         tk.Button(btns, text="Добавить поручения", bg=self.accent, fg=contrast(self.accent), relief="flat", font=FONT_SMALL_BOLD, padx=14, pady=6, cursor="hand2", command=run_add_only).pack(side="right")
+        self._finish_dialog_theme(win)
 
     def _run_plan_preview_async(self, docx_path: str, plan_name: str, period: str, dept_id: Optional[int]):
         q_params: Dict[str, str] = {"plan_name": plan_name}
@@ -3630,11 +3819,11 @@ class DesktopTaskWidget:
         sc.pack(fill="both", expand=True, padx=16, pady=(6, 10))
 
         for w_msg in preview.get("warnings") or []:
-            tk.Label(sc.inner, text=safe_tk_text("⚠ " + str(w_msg)), bg="#FEF3C7", fg="#92400E", font=FONT_SMALL, anchor="w", justify="left", wraplength=550, padx=8, pady=4).pack(fill="x", padx=6, pady=2)
+            tk.Label(sc.inner, text=safe_tk_text("⚠ " + str(w_msg)), bg=p["pill_bg"]["На доработке"], fg=p["state_fg"]["На доработке"], font=FONT_SMALL, anchor="w", justify="left", wraplength=550, padx=8, pady=4).pack(fill="x", padx=6, pady=2)
 
         for c in preview.get("conflicts") or []:
             msg = f"Конфликт ({c.get('existing_task_id') or 'стр. ' + str(c.get('source_row', '?'))}): {c.get('title', '')} — {c.get('reason', '')}"
-            tk.Label(sc.inner, text=safe_tk_text(msg), bg="#FEE2E2", fg="#991B1B", font=FONT_SMALL_BOLD, anchor="w", justify="left", wraplength=550, padx=8, pady=5).pack(fill="x", padx=6, pady=3)
+            tk.Label(sc.inner, text=safe_tk_text(msg), bg=p["pill_bg"]["Просрочено"], fg=p["state_fg"]["Просрочено"], font=FONT_SMALL_BOLD, anchor="w", justify="left", wraplength=550, padx=8, pady=5).pack(fill="x", padx=6, pady=3)
 
         to_arch = preview.get("to_archive") or []
         if to_arch:
@@ -3699,6 +3888,7 @@ class DesktopTaskWidget:
             command=confirm_apply,
         )
         apply_btn.pack(side="right")
+        self._finish_dialog_theme(win)
 
     def _open_questions(self, task_id: str):
         task = next((t for t in self.tasks if t["id"] == task_id), None)
@@ -3910,26 +4100,29 @@ class DesktopTaskWidget:
                 if st != 200 or not isinstance(data, list):
                     messagebox.showwarning("История", f"Не удалось загрузить историю ({st})", parent=p)
                     return
-                win = tk.Toplevel(p, bg="#FFFFFF")
+                pal = self.pal
+                win = tk.Toplevel(p, bg=pal["surface"])
                 win.title("История переходов")
                 win.geometry("500x440")
                 win.transient(p)
-                tk.Label(win, text=safe_tk_text(task.get("title", "")), bg="#FFFFFF", fg=INK,
+                tk.Label(win, text=safe_tk_text(task.get("title", "")), bg=pal["surface"], fg=pal["ink"],
                          font=FONT_BOLD, padx=14, pady=10, wraplength=460, justify="left", anchor="w").pack(fill="x")
-                sc = ScrollableFrame(win, bg="#F9FAFB")
+                sc = ScrollableFrame(win, bg=pal["bg"])
                 sc.pack(fill="both", expand=True, padx=14, pady=(0, 12))
                 if not data:
-                    tk.Label(sc.inner, text="Записей истории пока нет.", bg="#F9FAFB", fg=MUTED, pady=24).pack(fill="x")
+                    tk.Label(sc.inner, text="Записей истории пока нет.", bg=pal["bg"], fg=pal["muted"], pady=24).pack(fill="x")
                 for h in data:
-                    box = tk.Frame(sc.inner, bg="#FFFFFF", highlightbackground="#E2EAF4", highlightthickness=1, padx=10, pady=6)
+                    box = tk.Frame(sc.inner, bg=pal["surface"], highlightbackground=pal["border"], highlightthickness=1, padx=10, pady=6)
                     box.pack(fill="x", padx=6, pady=3)
                     act = action_names.get(h.get("action", ""), h.get("action", ""))
                     head = f"{h.get('created_at', '')} • {h.get('actor_name', '')} — {act}"
-                    tk.Label(box, text=safe_tk_text(head), bg="#FFFFFF", fg=INK, font=FONT_SMALL_BOLD, anchor="w").pack(fill="x")
+                    tk.Label(box, text=safe_tk_text(head), bg=pal["surface"], fg=pal["ink"], font=FONT_SMALL_BOLD, anchor="w").pack(fill="x")
                     note = h.get("note", "")
                     if note:
-                        tk.Label(box, text=safe_tk_text(note), bg="#FFFFFF", fg=MUTED, font=FONT_SMALL,
+                        tk.Label(box, text=safe_tk_text(note), bg=pal["surface"], fg=pal["muted"], font=FONT_SMALL,
                                  wraplength=430, justify="left", anchor="w").pack(fill="x", pady=(2, 0))
+
+                self._finish_dialog_theme(win)
 
             self._net_queue.put(("result", show))
 
@@ -3949,36 +4142,39 @@ class DesktopTaskWidget:
                 if st != 200 or not isinstance(data, list):
                     messagebox.showwarning("Архив задач", f"Не удалось загрузить архив ({st})", parent=self.root)
                     return
-                win = tk.Toplevel(self.root, bg="#FFFFFF")
+                pal = self.pal
+                win = tk.Toplevel(self.root, bg=pal["surface"])
                 win.title("Архив задач")
                 win.geometry("540x460")
                 win.transient(self.root)
-                tk.Label(win, text=f"Архивные задачи ({len(data)})", bg="#FFFFFF", fg=INK,
+                tk.Label(win, text=f"Архивные задачи ({len(data)})", bg=pal["surface"], fg=pal["ink"],
                          font=FONT_HEADER, padx=14, pady=10, anchor="w").pack(fill="x")
-                sc = ScrollableFrame(win, bg="#F4F8FD")
+                sc = ScrollableFrame(win, bg=pal["bg"])
                 sc.pack(fill="both", expand=True, padx=14, pady=(0, 12))
                 if not data:
-                    tk.Label(sc.inner, text="Архив пуст.", bg="#F4F8FD", fg=MUTED, pady=30).pack(fill="x")
+                    tk.Label(sc.inner, text="Архив пуст.", bg=pal["bg"], fg=pal["muted"], pady=30).pack(fill="x")
                 for t in data:
-                    row = tk.Frame(sc.inner, bg="#FFFFFF", highlightbackground="#D4DFEE", highlightthickness=1, padx=10, pady=8)
+                    row = tk.Frame(sc.inner, bg=pal["surface"], highlightbackground=pal["border"], highlightthickness=1, padx=10, pady=8)
                     row.pack(fill="x", padx=6, pady=4)
-                    tk.Label(row, text=safe_tk_text(t.get("title", "")), bg="#FFFFFF", fg=INK,
+                    tk.Label(row, text=safe_tk_text(t.get("title", "")), bg=pal["surface"], fg=pal["ink"],
                              font=FONT_SMALL_BOLD, anchor="w").pack(fill="x")
                     meta = f"{t.get('assignee') or 'Не назначен'} • Срок: {t.get('date', '')} • В архиве: {t.get('archived_at', '')}"
-                    tk.Label(row, text=safe_tk_text(meta), bg="#FFFFFF", fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(2, 6))
-                    btns = tk.Frame(row, bg="#FFFFFF")
+                    tk.Label(row, text=safe_tk_text(meta), bg=pal["surface"], fg=pal["muted"], font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(2, 6))
+                    btns = tk.Frame(row, bg=pal["surface"])
                     btns.pack(fill="x")
 
                     def restore_item(tid=t["id"], box=row):
                         self._request(tid, "PATCH", f"/api/tasks/{tid}", json_body={"action": "restore"})
                         box.destroy()
 
-                    tk.Button(btns, text="Восстановить", bg="#2A5CA8", fg="#FFFFFF", relief="flat",
+                    tk.Button(btns, text="Восстановить", bg=self.accent, fg=self.ink, relief="flat",
                               font=("Segoe UI", 8, "bold"), padx=10, pady=3, cursor="hand2",
                               command=restore_item).pack(side="left")
-                    tk.Button(btns, text="Архив (.zip)", bg="#E3EEFC", fg="#2A5CA8", relief="flat",
+                    tk.Button(btns, text="Архив (.zip)", bg=pal["pill_bg"]["Новое"], fg=pal["state_fg"]["Новое"], relief="flat",
                               font=("Segoe UI", 8, "bold"), padx=10, pady=3, cursor="hand2",
                               command=lambda item=t: self._download_task_archive(item)).pack(side="left", padx=6)
+
+                self._finish_dialog_theme(win)
 
             self._net_queue.put(("result", show))
 
@@ -4112,6 +4308,7 @@ class DesktopTaskWidget:
 
         tk.Button(wrap, text="Выгрузить", bg=self.accent, fg=self.ink, relief="flat",
                   font=FONT_SMALL_BOLD, padx=14, pady=6, command=run_export, cursor="hand2").pack(side="right")
+        self._finish_dialog_theme(win)
 
     def _check_for_updates(self, silent: bool = False):
         if getattr(self, "_update_checking", False) or not self.cfg.get("session_token"):
@@ -4438,11 +4635,10 @@ class DesktopTaskWidget:
 
             bar.bind("<Configure>", draw)
         if unread_msgs > 0:
-            ubg = "#3B1D24" if self.theme == "dark" else "#FEE2E2"
-            ufg = "#F87171" if self.theme == "dark" else "#B91C1C"
+            ubg, ufg = p["unread_bg"], p["unread_fg"]
             self.unread_banner = tk.Button(
                 self.summary,
-                text=f"✉  Непрочитанные сообщения: {unread_msgs} (в {unread_tasks} зад.)",
+                text=f"Новые сообщения: {unread_msgs}  ·  Задач: {unread_tasks}",
                 font=("Segoe UI", 9, "bold"),
                 bg=ubg, fg=ufg, activebackground=ubg, activeforeground=ufg,
                 relief="flat", bd=0, padx=10, pady=5, cursor="hand2",
@@ -4451,6 +4647,7 @@ class DesktopTaskWidget:
             self.unread_banner.pack(fill="x", padx=2, pady=(6, 0))
         else:
             self.unread_banner = None
+        theme_controls(self.summary, p, self.accent)
 
     def _prompt_completion_ref(self, task, on_confirm):
         """Напоминание исполнителю о реквизите выполненной задачи перед сдачей на проверку (с чекбоксом «Без реквизитов»)."""
@@ -4531,6 +4728,7 @@ class DesktopTaskWidget:
             relief="flat", font=FONT_SMALL, padx=10, pady=6, cursor="hand2", command=win.destroy,
         ).pack(side="left")
 
+        self._finish_dialog_theme(win)
         win.lift()
         win.focus_force()
 
@@ -4615,16 +4813,17 @@ class DesktopTaskWidget:
             messagebox.showinfo("Переназначение", "Список пользователей ещё не загружен.", parent=self.root)
             return
         parent_win = self.open_q_dialog if (self.open_q_dialog and self.open_q_dialog.winfo_exists()) else self.root
-        win = tk.Toplevel(parent_win, bg="#FFFFFF")
+        p = self.pal
+        win = tk.Toplevel(parent_win, bg=p["surface"])
         win.title("Назначить / переназначить исполнителя")
         win.resizable(False, False)
         win.transient(parent_win)
         win.attributes("-topmost", True)
         win.grab_set()
-        wrap = tk.Frame(win, bg="#FFFFFF", padx=16, pady=14)
+        wrap = tk.Frame(win, bg=p["surface"], padx=16, pady=14)
         wrap.pack(fill="both", expand=True)
-        tk.Label(wrap, text=safe_tk_text(f"Задача: {task.get('title', '')}"), bg="#FFFFFF", fg=INK, font=FONT_SMALL_BOLD, wraplength=320, justify="left").pack(anchor="w")
-        tk.Label(wrap, text=safe_tk_text(f"Текущий исполнитель: {task.get('assignee') or 'не указано'}"), bg="#FFFFFF", fg=MUTED, font=FONT_SMALL).pack(anchor="w", pady=(2, 8))
+        tk.Label(wrap, text=safe_tk_text(f"Задача: {task.get('title', '')}"), bg=p["surface"], fg=p["ink"], font=FONT_SMALL_BOLD, wraplength=320, justify="left").pack(anchor="w")
+        tk.Label(wrap, text=safe_tk_text(f"Текущий исполнитель: {task.get('assignee') or 'не указано'}"), bg=p["surface"], fg=p["muted"], font=FONT_SMALL).pack(anchor="w", pady=(2, 8))
         var = tk.StringVar(value=next(iter(all_choices)))
         ttk.Combobox(wrap, textvariable=var, values=list(all_choices.keys()), state="readonly", font=FONT_MAIN, width=32).pack(fill="x", pady=(0, 12))
 
@@ -4636,28 +4835,30 @@ class DesktopTaskWidget:
 
         tk.Button(wrap, text="Сохранить", bg=self.accent, fg=self.ink, relief="flat",
                   font=FONT_SMALL_BOLD, padx=12, pady=6, command=apply, cursor="hand2").pack(side="right")
+        self._finish_dialog_theme(win)
 
     def _request_reschedule(self, task):
-        win = tk.Toplevel(self.root, bg="#FFFFFF")
+        p = self.pal
+        win = tk.Toplevel(self.root, bg=p["surface"])
         win.title("Запрос переноса срока")
         win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
-        wrap = tk.Frame(win, bg="#FFFFFF", padx=16, pady=14)
+        wrap = tk.Frame(win, bg=p["surface"], padx=16, pady=14)
         wrap.pack(fill="both", expand=True)
-        tk.Label(wrap, text=safe_tk_text(task.get("title", "")), bg="#FFFFFF", fg=INK,
+        tk.Label(wrap, text=safe_tk_text(task.get("title", "")), bg=p["surface"], fg=p["ink"],
                  font=FONT_SMALL_BOLD, wraplength=320, justify="left").pack(anchor="w", pady=(0, 8))
-        tk.Label(wrap, text="Новая дата (ДД.ММ.ГГГГ):", bg="#FFFFFF", fg=MUTED, font=FONT_SMALL).pack(anchor="w")
+        tk.Label(wrap, text="Новая дата (ДД.ММ.ГГГГ):", bg=p["surface"], fg=p["muted"], font=FONT_SMALL).pack(anchor="w")
         cur_d = task.get("date", "")
         try:
             init_d = (datetime.date.fromisoformat(cur_d) + datetime.timedelta(days=3)).strftime("%d.%m.%Y")
         except ValueError:
             init_d = datetime.date.today().strftime("%d.%m.%Y")
         d_var = tk.StringVar(value=init_d)
-        tk.Entry(wrap, textvariable=d_var, font=FONT_MAIN, relief="solid", bd=1).pack(fill="x", pady=(2, 8))
-        tk.Label(wrap, text="Причина переноса:", bg="#FFFFFF", fg=MUTED, font=FONT_SMALL).pack(anchor="w")
+        tk.Entry(wrap, textvariable=d_var, font=FONT_MAIN, relief="flat", bd=0, bg=p["surface_alt"], fg=p["ink"], insertbackground=p["ink"]).pack(fill="x", pady=(2, 8))
+        tk.Label(wrap, text="Причина переноса:", bg=p["surface"], fg=p["muted"], font=FONT_SMALL).pack(anchor="w")
         r_var = tk.StringVar()
-        tk.Entry(wrap, textvariable=r_var, font=FONT_MAIN, relief="solid", bd=1).pack(fill="x", pady=(2, 12))
+        tk.Entry(wrap, textvariable=r_var, font=FONT_MAIN, relief="flat", bd=0, bg=p["surface_alt"], fg=p["ink"], insertbackground=p["ink"]).pack(fill="x", pady=(2, 12))
 
         def submit():
             raw = d_var.get().strip()
@@ -4683,6 +4884,7 @@ class DesktopTaskWidget:
 
         tk.Button(wrap, text="Отправить запрос", bg=self.accent, fg=self.ink, relief="flat",
                   font=FONT_SMALL_BOLD, padx=12, pady=6, command=submit, cursor="hand2").pack(side="right")
+        self._finish_dialog_theme(win)
 
     def _reject_reschedule(self, task):
         from tkinter.simpledialog import askstring
@@ -4734,6 +4936,7 @@ class DesktopTaskWidget:
         menu.add_separator()
         del_label = "Удалить…" if task.get("is_personal") else "В архив…"
         menu.add_command(label=del_label, command=lambda: self._delete_task(task["id"]))
+        theme_controls(menu, self.pal, self.accent)
         menu.bind("<Unmap>", lambda e: self._after(250, menu.destroy))
         menu.tk_popup(*self.root.winfo_pointerxy())
 
@@ -4752,10 +4955,10 @@ class DesktopTaskWidget:
             key = self.nav_keys[i]
             is_act = active == i
             b.configure(
-                fg=self.accent if is_act else p["muted"],
+                fg=readable_accent(self.accent, p["surface"]) if is_act else p["muted"],
                 bg=p["surface"],
                 activebackground=p["hover"],
-                activeforeground=self.accent if is_act else p["ink"],
+                activeforeground=readable_accent(self.accent, p["hover"]) if is_act else p["ink"],
                 image=self.icons_active[key] if is_act else self.icons[key],
             )
 
@@ -4893,6 +5096,7 @@ class DesktopTaskWidget:
                       fg=self.pal["ink"], padx=8).pack(side=side)
         tk.Label(frame, text=f"{first + 1}–{first + count} из {total}",
                  font=FONT_SMALL, bg=self.pal["bg"], fg=self.pal["muted"]).pack(expand=True)
+        theme_controls(frame, self.pal, self.accent)
 
     def _change_card_page(self, delta):
         page = max(0, min(self._card_page_count - 1, self._card_page + delta))
@@ -5013,9 +5217,10 @@ class DesktopTaskWidget:
             tk.Label(info, text=safe_tk_text(who), fg=p["muted"], bg=bg,
                      font=("Segoe UI", 9), anchor="w", width=1).pack(side="left", fill="x", expand=True, padx=10)
             if unread > 0:
-                ub = tk.Label(info, text=f"✉ +{unread}", font=("Segoe UI", 8, "bold"),
-                              bg="#DC2626", fg="#FFFFFF", padx=6, pady=1, cursor="hand2")
+                ub = tk.Label(info, text=f"+{unread}", font=("Segoe UI", 8, "bold"),
+                              bg=p["unread_bg"], fg=p["unread_fg"], padx=7, pady=2, cursor="hand2")
                 ub.bind("<Button-1>", lambda _e: self._open_questions(tid))
+                _attach_tooltip(ub, "Непрочитанные сообщения", p)
                 ub.pack(side="right", padx=(4, 0))
             elif count:
                 chat_lbl = tk.Label(info, text=" " + str(count), image=self.icons["chat"], compound="left",
@@ -5024,9 +5229,10 @@ class DesktopTaskWidget:
                 chat_lbl.pack(side="right", padx=(4, 0))
         else:
             if unread > 0:
-                ub = tk.Label(info, text=f"✉ +{unread}", font=("Segoe UI", 8, "bold"),
-                              bg="#DC2626", fg="#FFFFFF", padx=6, pady=1, cursor="hand2")
+                ub = tk.Label(info, text=f"+{unread}", font=("Segoe UI", 8, "bold"),
+                              bg=p["unread_bg"], fg=p["unread_fg"], padx=7, pady=2, cursor="hand2")
                 ub.bind("<Button-1>", lambda _e: self._open_questions(tid))
+                _attach_tooltip(ub, "Непрочитанные сообщения", p)
                 ub.pack(side="left", padx=(10, 4))
             elif count:
                 chat_lbl = tk.Label(info, text=" " + str(count), image=self.icons["chat"], compound="left",
@@ -5037,6 +5243,7 @@ class DesktopTaskWidget:
                 att_lbl = tk.Label(info, text=f"· {att_count} ф.", font=("Segoe UI", 8), bg=bg, fg=p["muted"], cursor="hand2")
                 att_lbl.bind("<Button-1>", lambda _e: self._open_questions(tid))
                 att_lbl.pack(side="left", padx=(4, 0))
+        theme_controls(card, p, self.accent)
         return card
 
     def _render_calendar(self):
@@ -5093,7 +5300,7 @@ class DesktopTaskWidget:
                     bg, fg = p["pill_bg"]["На доработке"], p["state_fg"]["На доработке"]
                 else:
                     bg = p["surface"]
-                    fg = p["border"] if not in_m else (p["over_fg"] if c_idx >= 6 else p["ink"])
+                    fg = p["muted"] if not in_m else (p["over_fg"] if c_idx >= 6 else p["ink"])
 
                 tk.Button(
                     grid, text=txt, bg=bg, fg=fg, activebackground=p["hover"], activeforeground=fg,
@@ -5131,13 +5338,14 @@ class DesktopTaskWidget:
             self._add_counter_row(inner, "▸", pname, cnt, lambda pr=pname: self._apply_filter("project", pr))
 
         tk.Frame(inner, bg=p["surface"], height=60).pack(fill="x")
+        theme_controls(inner, p, self.accent)
 
     def _add_counter_row(self, parent, icon: str, title: str, count: int, cmd):
         p = self.pal
         row = tk.Frame(parent, bg=p["surface"], cursor="hand2")
         row.pack(fill="x", pady=2)
         btn = tk.Button(
-            row, text=safe_tk_text(f"{icon}  {title}"), font=FONT_MAIN, bg=p["surface"], fg=p["ink"],
+            row, text=safe_tk_text(title), font=FONT_SMALL_BOLD, bg=p["surface"], fg=p["ink"],
             activebackground=p["hover"], activeforeground=p["ink"], relief="flat", bd=0, anchor="w", padx=6, pady=4,
             cursor="hand2", command=cmd,
         )

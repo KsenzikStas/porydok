@@ -369,6 +369,140 @@ class ClientTest(unittest.TestCase):
         self.root.update()
         self.assertEqual(app.theme, "light")
 
+    def test_theme_transition_updates_live_dialogs_and_controls(self):
+        app = self.app
+        light, dark = client.THEMES["light"], client.THEMES["dark"]
+        task = dict(app.tasks[0], completion_ref="", attachments=[{"id": "a", "original_name": "Документ.pdf", "size_bytes": 100}],
+                    questions=[{"author": "Иванов", "text": "Тест", "created_at": "12:00"}])
+        dlg = client.TaskQuestionsDialog(self.root, task, "Иванов", lambda *_: None,
+                                         theme="light", accent=app.accent, accent_ink=app.ink,
+                                         on_download=lambda *_: None)
+        app.open_q_dialog = dlg
+        dlg.msg_var.set("Набросок сообщения")
+        dlg.ref_var.set("Неотправленный реквизит")
+        dlg.start_cooldown(3)
+        # Keep disabled/cooldown state but avoid a live timer in teardown.
+        dlg.after_cancel(dlg._cooldown_job)
+        dlg._cooldown_job = None
+        self.root.update()
+        app._toggle_theme()
+        self.root.update()
+        self.assertEqual(dlg.theme, "dark")
+        self.assertIs(dlg.pal, dark)
+        self.assertEqual(dlg.cget("bg"), dark["surface"])
+        self.assertEqual(dlg.entry.cget("bg"), dark["surface_alt"])
+        self.assertEqual(dlg.ref_entry.cget("fg"), dark["ink"])
+        self.assertEqual(dlg.msg_var.get(), "Набросок сообщения")
+        self.assertEqual(dlg.ref_var.get(), "Неотправленный реквизит")
+        self.assertEqual(dlg.send_btn.cget("state"), "disabled")
+        self.assertEqual(str(app.menu.cget("bg")), dark["surface"])
+        self.assertEqual(str(app.filters.cget("fg")), dark["ink"])
+        app.cfg["custom_color"] = "#D9A441"
+        app._paint_accent()
+        self.assertEqual(app.accent, "#D9A441")
+        self.assertEqual(dlg.send_btn.cget("bg"), "#D9A441")
+        self.assertGreaterEqual(client.contrast_ratio(dlg.send_btn.cget("fg"), dlg.send_btn.cget("bg")), 4.5)
+        app._toggle_theme()
+        self.root.update()
+        self.assertEqual(dlg.theme, "light")
+        self.assertEqual(dlg.entry.cget("bg"), light["surface_alt"])
+        self.assertEqual(dlg.msg_var.get(), "Набросок сообщения")
+        if dlg._cooldown_job is not None:
+            dlg.after_cancel(dlg._cooldown_job)
+        dlg.destroy()
+
+        # Login/settings and readonly Combobox/drop-down must follow the actual app theme.
+        app._toggle_theme()
+        settings = client.LoginSettingsDialog(self.root, app.cfg)
+        self.root.update()
+        self.assertEqual(settings.cget("bg"), dark["surface"])
+        form = settings.winfo_children()[0]
+        login_entry = form.grid_slaves(row=1, column=1)[0]
+        self.assertEqual(login_entry.cget("bg"), dark["surface_alt"])
+        self.assertEqual(login_entry.cget("fg"), dark["ink"])
+        app._toggle_theme()
+        self.assertEqual(settings.cget("bg"), light["surface"])
+        self.assertEqual(login_entry.cget("bg"), light["surface_alt"])
+        settings.destroy()
+
+        add = client.AddTaskDialog(self.root, app.selected_date, "Иванов", ["План"],
+                                   theme="light", accent=app.accent, accent_ink=app.ink)
+        add.title_var.set("Новая задача")
+        self.root.update()
+        app._toggle_theme()
+        self.root.update()
+        self.assertEqual(add.cget("bg"), dark["surface"])
+        self.assertEqual(add.title_var.get(), "Новая задача")
+        style = client.ttk.Style(self.root)
+        self.assertEqual(style.lookup("TCombobox", "fieldbackground", ("readonly",)), dark["surface_alt"])
+        self.assertEqual(style.lookup("TCombobox", "foreground", ("readonly",)), dark["ink"])
+        combos = [w for w in add.winfo_children()[0].winfo_children() if isinstance(w, client.ttk.Combobox)]
+        self.assertTrue(combos)
+        popup = combos[0].tk.call("ttk::combobox::PopdownWindow", str(combos[0]))
+        self.assertEqual(combos[0].tk.call(popup + ".f.l", "cget", "-background"), dark["surface"])
+        add.destroy()
+        app._toggle_theme()
+        self.assertEqual(style.lookup("TCombobox", "fieldbackground", ("readonly",)), light["surface_alt"])
+
+    def test_appearance_changes_its_own_theme_and_cancel_restores(self):
+        app = self.app
+        seen = []
+        def descend(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from descend(child)
+        def preview():
+            win = self.root.grab_current()
+            try:
+                dark_radio = next(w for w in descend(win) if isinstance(w, client.tk.Radiobutton)
+                                  and w.cget("text") == "Тёмная")
+                dark_radio.invoke()
+                seen.append((win.cget("bg"), app.theme))
+            finally:
+                win.tk.call(win.protocol("WM_DELETE_WINDOW"))
+        self.root.after(100, preview)
+        app._appearance()
+        self.assertEqual(seen, [(client.THEMES["dark"]["surface"], "dark")])
+        self.assertEqual(app.theme, "light")
+
+    def test_auxiliary_dialogs_use_dark_palette(self):
+        app = self.app
+        app._toggle_theme()
+        p = client.THEMES["dark"]
+        app.user_role = "admin"
+        app.is_admin = True
+        app.users = [{"id": 2, "login": "test", "full_name": "Тест", "is_active": True}]
+        app.departments = [{"id": 1, "name": "Отдел"}]
+        task = dict(app.tasks[0], id="synthetic", title="Тестовая задача")
+        app._bind_assignee(task)
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        self.assertEqual(win.cget("bg"), p["surface"])
+        win.destroy()
+        app._request_reschedule(task)
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        self.assertEqual(win.cget("bg"), p["surface"])
+        entries = [w for w in win.winfo_children()[0].winfo_children() if isinstance(w, client.tk.Entry)]
+        self.assertTrue(entries)
+        self.assertEqual(entries[0].cget("bg"), p["surface_alt"])
+        win.destroy()
+        with patch.object(client, "http_request", return_value=(200, [task])):
+            app._open_archive_dialog()
+            self.pump(lambda: any(isinstance(w, client.tk.Toplevel) and w.title() == "Архив задач"
+                                  for w in self.root.winfo_children()))
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        self.assertEqual(win.cget("bg"), p["surface"])
+        app._toggle_theme()
+        self.assertEqual(win.cget("bg"), client.THEMES["light"]["surface"])
+        win.destroy()
+        with patch.object(client, "http_request", return_value=(200, [{"action":"created","note":"Тест"}])):
+            app._open_task_history(task, self.root)
+            self.pump(lambda: any(isinstance(w, client.tk.Toplevel) and w.title() == "История переходов"
+                                  for w in self.root.winfo_children()))
+        win = next(w for w in self.root.winfo_children() if isinstance(w, client.tk.Toplevel))
+        app._toggle_theme()
+        self.assertEqual(win.cget("bg"), p["surface"])
+        win.destroy()
+
     def test_notifications_and_deadline_reminders(self):
         app = self.app
         sent = []
@@ -498,6 +632,15 @@ class ClientTest(unittest.TestCase):
 
 
 class ClientUnitSafetyTest(unittest.TestCase):
+    def test_custom_accent_contrast_preserves_fill_and_legibility(self):
+        for color in ("#2563EB", "#808080", "#D9A441", "#FFFFFF", "#000000", "#5F8DA0", "#F8B4D9"):
+            with self.subTest(color=color):
+                self.assertEqual(client.system_color({"custom_color": color}), color)
+                self.assertGreaterEqual(client.contrast_ratio(color, client.contrast(color)), 4.5)
+                for p in client.THEMES.values():
+                    foreground = client.readable_accent(color, p["surface"])
+                    self.assertGreaterEqual(client.contrast_ratio(foreground, p["surface"]), 4.5)
+
     def test_config_recovers_invalid_json_and_saves_atomically_without_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "widget_config.json")
