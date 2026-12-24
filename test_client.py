@@ -264,6 +264,38 @@ class ClientTest(unittest.TestCase):
             app._switch_tab(tab)
             self.root.update()
 
+    def test_table_updates_only_changed_rows(self):
+        app = self.app
+        app._toggle_mode()
+        app.table.selection_set("5")
+        with patch.object(app.table, "delete", wraps=app.table.delete) as delete, \
+             patch.object(app.table, "insert", wraps=app.table.insert) as insert, \
+             patch.object(app.table, "item", wraps=app.table.item) as item:
+            changed = list(app.tasks)
+            changed[0] = dict(changed[0], title="Новый заголовок")
+            app._handle_sync_payload({"tasks": changed, "workflow": False})
+            delete.assert_not_called()
+            insert.assert_not_called()
+            self.assertEqual(item.call_count, 1)
+        self.assertEqual(app.table.selection(), ("5",))
+        self.assertEqual(app.table.set("0", "title"), "Новый заголовок")
+        app._fill_table(list(reversed(changed)))
+        self.assertEqual(app.table.get_children()[0], "29")
+        app._fill_table([])
+        self.assertEqual(app.table.get_children(), ())
+
+    def test_read_badge_refresh_does_not_mutate_snapshot(self):
+        app = self.app
+        task = dict(app.tasks[0], unread_count=1, questions=[{"id":"q"}])
+        app._handle_sync_payload({"tasks":[task], "workflow":False})
+        previous = app.cards["0"][1]
+        app.cfg["session_token"] = ""
+        app._mark_task_read("0")
+        self.assertEqual(task["unread_count"], 1)
+        self.assertEqual(app.tasks[0]["unread_count"], 0)
+        self.assertIsNot(app.cards["0"][1], previous)
+        self.assertFalse(previous.winfo_exists())
+
     def test_table(self):
         app = self.app
         app._toggle_mode()

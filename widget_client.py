@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import calendar
-import copy
 import ctypes
 import datetime
 import ipaddress
@@ -631,6 +630,16 @@ def _dpi_scale(root: Optional[tk.Misc] = None) -> float:
     if root is None:
         return 1.0
     try:
+        if sys.platform == "win32":
+            try:
+                get_dpi = ctypes.windll.user32.GetDpiForWindow
+                get_dpi.argtypes = [ctypes.c_void_p]
+                get_dpi.restype = ctypes.c_uint
+                dpi = get_dpi(root.winfo_id())
+                if dpi:
+                    return max(1.0, min(2.5, dpi / 96.0))
+            except (AttributeError, OSError):
+                pass
         dpi = float(root.winfo_fpixels("1i"))
         if dpi >= 96.0:
             return max(1.0, min(2.5, dpi / 96.0))
@@ -896,8 +905,8 @@ class SSEWorker(threading.Thread):
                             try:
                                 payload = json.loads(payload_str)
                                 snapshot = reconstruct_sse_tasks(snapshot, payload)
-                                # The UI mutates task fields optimistically; keep the wire base independent.
-                                payload["tasks"] = copy.deepcopy(snapshot)
+                                # Widgets use copy-on-write for local edits. Keep the list private.
+                                payload["tasks"] = list(snapshot)
                                 payload["type"] = "sync"
                                 self.out_queue.put(("sync", payload))
                             except (ValueError, KeyError, TypeError, AttributeError):
@@ -2878,6 +2887,7 @@ class DesktopTaskWidget:
         style.configure("Tasks.Treeview", rowheight=36, font=FONT_SMALL, foreground=INK, background="white")
         style.configure("Tasks.Treeview.Heading", font=FONT_SMALL_BOLD)
         style.map("Tasks.Treeview", background=[("selected", self.accent)], foreground=[("selected", self.ink)])
+        self._table_rows = {}
         self.table = tree = ttk.Treeview(inner, columns=tuple(self.columns), show="headings",
                                          selectmode="browse", style="Tasks.Treeview")
         for key, width in zip(self.columns, (265, 154, 108, 130, 148, 58, 110)):
@@ -2940,7 +2950,8 @@ class DesktopTaskWidget:
                     return len(t.get("questions") or [])
                 return task_state(t)[0] if key == "status" else str(t.get(key, "")).casefold()
             items.sort(key=sort_value, reverse=self.reverse)
-        tree.delete(*tree.get_children())
+        previous = self._table_rows
+        rows = {}
         for n, t in enumerate(items):
             status = task_state(t)[0]
             tags = ["odd" if n%2 else "even"]
@@ -2953,8 +2964,22 @@ class DesktopTaskWidget:
             chat_cell = f"{q_cnt} (+{unread_cnt})" if unread_cnt else str(q_cnt)
             fields = [t.get("title"), t.get("assignee"), ".".join(reversed(t.get("date","").split("-"))),
                       status, t.get("project"), chat_cell, t.get("tag")]
-            tree.insert("", "end", iid=t["id"], values=[safe_tk_text(v or "") for v in fields], tags=tags)
-        if selected and tree.exists(selected[0]):
+            tid = t["id"]
+            rows[tid] = (fields, tags)
+            if previous.get(tid) == rows[tid]:
+                continue
+            values = [safe_tk_text(v or "") for v in fields]
+            if tid in previous:
+                tree.item(tid, values=values, tags=tags)
+            else:
+                tree.insert("", "end", iid=tid, values=values, tags=tags)
+        removed = previous.keys() - rows.keys()
+        if removed:
+            tree.delete(*removed)
+        if tuple(rows) != tuple(previous):
+            tree.set_children("", *rows)
+        self._table_rows = rows
+        if selected and selected[0] in rows and tree.selection() != selected:
             tree.selection_set(selected[0])
             tree.focus(selected[0])
         tree.yview_moveto(offset)
@@ -3018,6 +3043,12 @@ class DesktopTaskWidget:
 
     def _remember_geometry(self):
         w = self.root
+        if sys.platform == "win32" and w.state() == "normal":
+            scale = _dpi_scale(w)
+            if abs(scale - self.dpi_scale) > .01:
+                self.dpi_scale = scale
+                self.fab._size = round(48 * scale)
+                self._apply_theme()
         if w.state() == "normal" and w.winfo_width() > 100:
             self.cfg["table_rect" if self.wide else "widget_rect"] = [
                 w.winfo_width(), w.winfo_height(), w.winfo_x(), w.winfo_y()]
@@ -3148,7 +3179,8 @@ class DesktopTaskWidget:
         style = configure_ttk_theme(self.root, p, self.accent)
         style.configure(
             "Tasks.Treeview",
-            rowheight=dens["row_h"],
+            rowheight=max(round(dens["row_h"] * self.dpi_scale),
+                          int(self.root.tk.call("font", "metrics", FONT_SMALL, "-linespace")) + 8),
             font=FONT_SMALL,
             foreground=ink,
             background=surf,
@@ -3434,14 +3466,15 @@ class DesktopTaskWidget:
                     if int(t.get("unread_count") or 0) > 0:
                         self._mark_task_read(tid)
                     if self.open_q_dialog.last_task != t:
-                        self.open_q_dialog.update_task(t)
+                        self.open_q_dialog.update_task(dict(t, unread_count=0))
                     break
 
     def _mark_task_read(self, task_id: str):
         changed = False
-        for t in self.tasks:
+        for i, t in enumerate(self.tasks):
             if t["id"] == task_id and int(t.get("unread_count") or 0) > 0:
-                t["unread_count"] = 0
+                self.tasks = list(self.tasks)
+                self.tasks[i] = dict(t, unread_count=0)
                 changed = True
                 break
         if changed:
@@ -3896,6 +3929,7 @@ class DesktopTaskWidget:
             return
         if int(task.get("unread_count") or 0) > 0:
             self._mark_task_read(task_id)
+            task = dict(task, unread_count=0)
         self._modal_open = True
         dlg = TaskQuestionsDialog(
             self.root,
@@ -5189,7 +5223,9 @@ class DesktopTaskWidget:
         title = tk.Label(top, text=safe_tk_text(task.get("title", "")), bg=bg, fg=p["muted"] if done else p["ink"],
                          font=dens["title_font"], wraplength=310, anchor="w", justify="left", cursor="hand2")
         title.pack(side="left", fill="x", expand=True)
-        top.bind("<Configure>", lambda e: title.configure(wraplength=max(120, e.width - 34)))
+        # Use the width Tk actually gave the title after packing action buttons.
+        title.bind("<Configure>", lambda e: title.configure(wraplength=max(1, e.width))
+                   if e.width > 1 and int(title.cget("wraplength")) != e.width else None)
         title.bind("<Button-1>", lambda e: self._open_questions(tid))
         info = tk.Frame(area, bg=bg)
         info.pack(fill="x", pady=dens["info_pady"])
@@ -5211,6 +5247,10 @@ class DesktopTaskWidget:
         unread = int(task.get("unread_count") or 0)
         count = len(task.get("questions") or [])
         att_count = len(task.get("attachments") or [])
+        if count and not unread:
+            chat_key = ("chat", p["muted"], bg, self.dpi_scale)
+            if chat_key not in self.rings:
+                self.rings[chat_key] = glyph("chat", p["muted"], bg, scale=self.dpi_scale)
         if self.is_admin or not self.only_mine_var.get():
             co_cnt = len(task.get("coassignees") or [])
             who = (task.get("assignee") or "Не назначен") + (f" +{co_cnt}" if co_cnt else "")
@@ -5223,7 +5263,7 @@ class DesktopTaskWidget:
                 _attach_tooltip(ub, "Непрочитанные сообщения", p)
                 ub.pack(side="right", padx=(4, 0))
             elif count:
-                chat_lbl = tk.Label(info, text=" " + str(count), image=self.icons["chat"], compound="left",
+                chat_lbl = tk.Label(info, text=" " + str(count), image=self.rings[chat_key], compound="left",
                                     font=("Segoe UI", 9), bg=bg, fg=p["muted"], cursor="hand2")
                 chat_lbl.bind("<Button-1>", lambda _e: self._open_questions(tid))
                 chat_lbl.pack(side="right", padx=(4, 0))
@@ -5235,7 +5275,7 @@ class DesktopTaskWidget:
                 _attach_tooltip(ub, "Непрочитанные сообщения", p)
                 ub.pack(side="left", padx=(10, 4))
             elif count:
-                chat_lbl = tk.Label(info, text=" " + str(count), image=self.icons["chat"], compound="left",
+                chat_lbl = tk.Label(info, text=" " + str(count), image=self.rings[chat_key], compound="left",
                                     font=("Segoe UI", 9), bg=bg, fg=p["muted"], cursor="hand2")
                 chat_lbl.bind("<Button-1>", lambda _e: self._open_questions(tid))
                 chat_lbl.pack(side="left", padx=(12, 4))
@@ -5314,7 +5354,7 @@ class DesktopTaskWidget:
         today_iso = today.isoformat()
         cnt_all = sum(1 for t in self.tasks if not t.get("done"))
         cnt_today = sum(1 for t in self.tasks if not t.get("done") and t.get("date") == today_iso)
-        cnt_over = sum(1 for t in self.tasks if not t.get("done") and t.get("date", "") < today_iso)
+        cnt_over = sum(1 for t in self.tasks if overdue(t))
         cnt_unread = sum(1 for t in self.tasks if int(t.get("unread_count") or 0) > 0)
         cnt_q = sum(1 for t in self.tasks if len(t.get("questions") or []) > 0)
 
