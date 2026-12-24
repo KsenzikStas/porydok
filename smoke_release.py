@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from urllib.request import build_opener, ProxyHandler, Request
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 import uuid
 
 from check_pe import verify_pe
@@ -46,6 +46,74 @@ def request(base, route, body=None, token=None):
                   data=json.dumps(body).encode("utf-8") if body is not None else None)
     with OPENER.open(req, timeout=3) as response:
         return response.status, response.read()
+
+
+def exercise_server_api(base, secret):
+    """Check the real application API contract without logging bodies/credentials."""
+    def expect(route, *, body=None, token=None, expected=200):
+        method = "POST" if body is not None else "GET"
+        try:
+            status, data = request(base, route, body, token)
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            raise RuntimeError(f"{method} {route}: expected HTTP {expected}, got {status}") from None
+        if status != expected:
+            raise RuntimeError(f"{method} {route}: expected HTTP {expected}, got {status}")
+        try:
+            return json.loads(data)
+        except (ValueError, UnicodeError):
+            raise RuntimeError(f"{method} {route}: response was not JSON") from None
+
+    login = expect("/api/login", body={"login": "admin", "password": secret})
+    token = login.get("token") if isinstance(login, dict) else None
+    if not isinstance(token, str) or not token:
+        raise RuntimeError("Login succeeded without a session token.")
+    who = expect("/api/me", token=token)
+    if not isinstance(who, dict) or who.get("login") != "admin":
+        raise RuntimeError("Authenticated identity did not match synthetic admin.")
+    # Unlike other entity creation routes, POST /api/tasks explicitly returns 200.
+    task = expect("/api/tasks", body={"title": "Synthetic smoke task", "is_personal": True}, token=token)
+    if not isinstance(task, dict) or not task.get("id") or not task.get("is_personal"):
+        raise RuntimeError("Task creation did not return the synthetic personal task.")
+    task_id = task["id"]
+    tasks = expect("/api/tasks", token=token)
+    if not isinstance(tasks, list) or not any(isinstance(t, dict) and t.get("id") == task_id for t in tasks):
+        raise RuntimeError("Created task was not returned by the authenticated list.")
+    logged_out = expect("/api/logout", body={}, token=token)
+    if not isinstance(logged_out, dict) or logged_out.get("ok") is not True:
+        raise RuntimeError("Logout did not return its success status.")
+    try:
+        request(base, "/api/me", token=token)
+    except HTTPError as exc:
+        status = exc.code
+        exc.close()
+        if status != 401:
+            raise RuntimeError(f"Revoked-session check expected HTTP 401, got {status}") from None
+    else:
+        raise RuntimeError("Revoked session still returned authenticated data.")
+    return task_id
+
+
+def print_safe_diagnostic(log):
+    """Only print recent diagnostics from the isolated synthetic test folder."""
+    try:
+        raw = log.read_bytes()[-8192:]
+    except OSError:
+        return
+    message = raw.decode("utf-8", errors="replace")
+    safe_lines = []
+    for line in message.splitlines():
+        # Never pass along a password or token-bearing log line, even from this
+        # disposable database. Server stack traces and route/status lines remain.
+        lower = line.lower()
+        if any(word in lower for word in ("парол", "password", "smokeonly-", "bearer ", "authorization:", "token=")):
+            continue
+        safe_lines.append(line)
+    if safe_lines:
+        print("Isolated application diagnostic (sensitive lines omitted):", flush=True)
+        for line in safe_lines:
+            print(line.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
 
 
 def cleanup_test_process(process):
@@ -76,49 +144,52 @@ def smoke_server(exe, work):
                PYTHONIOENCODING="utf-8")
     base = f"http://127.0.0.1:{port}"
     log = work / "smoke-server.log"
-    with log.open("wb") as stream:
-        process = subprocess.Popen([str(target)], cwd=work, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=stream, stderr=subprocess.STDOUT,
-                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-        try:
-            def ready():
-                if process.poll() is not None:
-                    raise RuntimeError(f"Frozen server exited early ({process.returncode}).")
-                try:
-                    code, html = request(base, "/")
-                except (URLError, OSError):
-                    return False
-                return code == 200 and b"theme.js" in html and b"app.js" in html
-            wait_for(ready, 45, "Frozen server did not start on loopback.")
-            for route in ("/assets/app.css", "/assets/theme.js", "/assets/app.js"):
-                code, payload = request(base, route)
-                if code != 200 or len(payload) < 50:
-                    raise RuntimeError(f"Missing packaged web asset: {route}")
-            code, data = request(base, "/api/login", {"login": "admin", "password": secret})
-            assert code == 200
-            token = json.loads(data)["token"]
-            code, data = request(base, "/api/me", token=token)
-            assert code == 200 and json.loads(data)["login"] == "admin"
-            code, data = request(base, "/api/tasks", {"title": "Synthetic smoke task", "is_personal": True}, token=token)
-            assert code == 201
-            task_id = json.loads(data)["id"]
-            code, data = request(base, "/api/tasks", token=token)
-            assert code == 200 and any(t["id"] == task_id for t in json.loads(data))
-            request(base, "/api/logout", {}, token=token)
-            # Ctrl+Break goes to this process group only; server maps it to
-            # KeyboardInterrupt and executes its normal server_close() cleanup.
-            process.send_signal(signal.CTRL_BREAK_EVENT)
-            process.wait(timeout=20)
-            if process.returncode != 0:
-                raise RuntimeError(f"Frozen server did not exit cleanly ({process.returncode}).")
-        finally:
-            cleanup_test_process(process)
+    try:
+        with log.open("wb") as stream:
+            process = subprocess.Popen([str(target)], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=stream, stderr=subprocess.STDOUT,
+                                       creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            try:
+                def ready():
+                    if process.poll() is not None:
+                        raise RuntimeError(f"Frozen server exited early ({process.returncode}).")
+                    try:
+                        code, html = request(base, "/")
+                    except (URLError, OSError):
+                        return False
+                    return code == 200 and b"theme.js" in html and b"app.js" in html
+                wait_for(ready, 45, "Frozen server did not start on loopback.")
+                print("Frozen server opened its loopback web panel.", flush=True)
+                for route in ("/assets/app.css", "/assets/theme.js", "/assets/app.js"):
+                    code, payload = request(base, route)
+                    if code != 200 or len(payload) < 50:
+                        raise RuntimeError(f"Missing packaged web asset: {route}")
+                task_id = exercise_server_api(base, secret)
+                print("Frozen server API: synthetic auth/task/logout and token revocation OK.", flush=True)
+                # Ctrl+Break goes to this process group only; server maps it to
+                # KeyboardInterrupt and executes its normal server_close() cleanup.
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+                process.wait(timeout=20)
+                if process.returncode != 0:
+                    raise RuntimeError(f"Frozen server did not exit cleanly ({process.returncode}).")
+                print("Frozen server returned exit code 0 after Ctrl+Break.", flush=True)
+            finally:
+                cleanup_test_process(process)
+    except Exception:
+        print_safe_diagnostic(log)
+        raise
     db = work / "server_tasks.db"
     if not db.is_file() or (work / "initial_admin_password.txt").exists():
         raise RuntimeError("Unexpected server bootstrap output.")
-    with sqlite3.connect(str(db)) as conn:
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute("SELECT title FROM tasks WHERE id=?", (task_id,)).fetchone()[0] == "Synthetic smoke task"
+    conn = sqlite3.connect(str(db))
+    try:
+        if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise RuntimeError("Frozen server database failed SQLite integrity_check.")
+        row = conn.execute("SELECT title FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row != ("Synthetic smoke task",):
+            raise RuntimeError("Synthetic task did not persist after the clean shutdown.")
+    finally:
+        conn.close()
     print("Frozen server: loopback HTTP/assets, synthetic auth/task, console shutdown and SQLite integrity OK.")
 
 
@@ -186,6 +257,10 @@ def smoke_client(exe, work):
         def ready():
             if process.poll() is not None:
                 raise RuntimeError(f"Frozen client exited before its login window ({process.returncode}).")
+            err_log = work / "client_error.log"
+            if err_log.is_file() and err_log.stat().st_size:
+                print_safe_diagnostic(err_log)
+                raise RuntimeError("Frozen client reported a startup error.")
             return find_client_window(target)
         hwnd = wait_for(ready, 45, "Frozen client did not show its login window.")
         user = ctypes.WinDLL("user32", use_last_error=True)
@@ -220,10 +295,18 @@ def main():
             return
         # The CI runner may not have a console. A separate controller with a
         # dedicated console owns the server's process group and Ctrl+Break.
-        subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()),
-                        str(args.built_dir.resolve()), args.architecture, "--server-only"],
-                       creationflags=subprocess.CREATE_NEW_CONSOLE,
-                       check=True, timeout=100)
+        controller = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()),
+                                     str(args.built_dir.resolve()), args.architecture, "--server-only"],
+                                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                                    check=False, timeout=100)
+        # New console does not inherit the CI console's output. Capture its
+        # pipe explicitly so every progress line and traceback reaches CI.
+        if controller.stdout:
+            print(controller.stdout.decode("utf-8", errors="replace"), end="", flush=True)
+        if controller.returncode:
+            raise RuntimeError(f"Frozen-server controller exited with status {controller.returncode}.")
         smoke_client(client, path / "client")
 
 
