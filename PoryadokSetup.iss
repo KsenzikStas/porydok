@@ -386,7 +386,7 @@ begin
   if Step = usPostUninstall then begin
     if PurgeData and DirExists(ExpandConstant('{app}')) then
       RemoveDir(ExpandConstant('{app}'));
-    if CleanupFailed or (PurgeData and DirExists(ExpandConstant('{app}'))) then
+    if CleanupFailed then
       SuppressibleMsgBox('В папке остались файлы или ссылки. Проверьте их вручную:' +
         '' + #13#10 + Base, mbInformation, MB_OK, IDOK);
   end;

@@ -70,6 +70,10 @@ def verify():
             assert before == (digest(cfg), digest(fixture))
             assert digest(exe) == digest(Path("dist/x64") / exe.name)
             run_setup(target / "unins000.exe")
+            for _ in range(100):
+                if not list(target.glob("unins*.exe")):
+                    break
+                time.sleep(.1)
             assert not exe.exists()
             assert before == (digest(cfg), digest(fixture))
             for keep_extra in (False, True):
@@ -91,9 +95,10 @@ def verify():
                 if keep_extra:
                     for name in extras:
                         (target / name).write_bytes(b"keep")
-                run_setup(target / "unins000.exe", "/PURGE=" + role + "-DELETE-DATA")
-                for _ in range(50):
-                    if keep_extra or not target.exists():
+                (uninstaller,) = list(target.glob("unins*.exe"))
+                run_setup(uninstaller, "/PURGE=" + role + "-DELETE-DATA")
+                for _ in range(120):
+                    if not target.exists() or (keep_extra and not uninstaller.exists()):
                         break
                     time.sleep(.1)
                 assert not exe.exists() and not cfg.exists() and not fixture.exists()
