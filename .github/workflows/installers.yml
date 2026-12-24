@@ -1,0 +1,47 @@
+name: Windows setup 7.4.0
+on:
+  push:
+    paths: ['PoryadokSetup.iss', 'Server-First-Run.txt', 'installer_ci.py', '.github/workflows/installers.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  setup:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch and verify 7.4.0 x86 and x64 pilot builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B installer_ci.py prepare
+      - name: Compile Russian setup wizards
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup installation failed" }
+          }
+          & $compiler PoryadokSetup.iss
+          if ($LASTEXITCODE) { throw "Client compile failed" }
+          & $compiler /DServer PoryadokSetup.iss
+          if ($LASTEXITCODE) { throw "Server compile failed" }
+      - name: Test setup, upgrade, removal, preservation and frozen programs
+        run: python -B installer_ci.py verify
+      - name: Upload Client Setup EXE
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: dist/setup/PoryadokClientSetup-7.4.0.exe
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload Server Setup EXE
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: dist/setup/PoryadokServerSetup-7.4.0.exe
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
