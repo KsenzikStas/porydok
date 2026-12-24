@@ -10,6 +10,7 @@ server_tasks.json
 tasks_cache.json
 tasks_cache.json.*
 widget_config.json
+widget_config.json.*
 server_config.json
 server_uploads/
 client_updates/

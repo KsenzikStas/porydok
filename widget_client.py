@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+import copy
 import ctypes
 import datetime
 import ipaddress
@@ -191,8 +192,10 @@ def load_config() -> Dict[str, Any]:
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
-                cfg.update(json.load(f))
-        except (OSError, json.JSONDecodeError):
+                stored = json.load(f)
+                if isinstance(stored, dict):
+                    cfg.update(stored)
+        except (OSError, UnicodeError, json.JSONDecodeError):
             pass
     # Old versions persisted raw session credentials. Force a fresh login and
     # scrub the legacy file immediately without changing the saved preferences.
@@ -205,6 +208,7 @@ def load_config() -> Dict[str, Any]:
 
 
 def save_config(cfg: Dict[str, Any]):
+    tmp_path = CONFIG_FILE + ".tmp"
     try:
         to_save = dict(cfg)
         # Session tokens are process-memory only on every platform.
@@ -212,10 +216,14 @@ def save_config(cfg: Dict[str, Any]):
         to_save.pop("api_token", None)
         if not to_save.get("remember_login", True):
             to_save["user_login"] = ""
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(to_save, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+        os.replace(tmp_path, CONFIG_FILE)
+    except (OSError, TypeError, ValueError):
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def load_cache() -> List[Dict[str, Any]]:
@@ -225,7 +233,7 @@ def load_cache() -> List[Dict[str, Any]]:
                 data = json.load(f)
             if isinstance(data, list):
                 return data
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             pass
     return []
 
@@ -817,6 +825,29 @@ def _fmt_size(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} МБ"
 
 
+def reconstruct_sse_tasks(previous: Optional[List[Dict[str, Any]]], payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if payload.get("type") != "delta":
+        tasks = payload.get("tasks")
+        if not isinstance(tasks, list):
+            raise ValueError("Missing SSE snapshot")
+        return tasks
+    if previous is None:
+        raise ValueError("SSE delta without snapshot")
+    tasks = {task["id"]: task for task in previous}
+    for key in payload["removed"]:
+        if key not in tasks:
+            raise ValueError("Unknown SSE deletion")
+        del tasks[key]
+    for task in payload["changed"]:
+        tasks[task["id"]] = task
+    order = payload.get("order", list(tasks))
+    if len(order) != len(tasks) or set(order) != set(tasks):
+        raise ValueError("Invalid SSE ordering")
+    if payload.get("total_visible", len(tasks)) != len(tasks):
+        raise ValueError("Invalid SSE task count")
+    return [tasks[key] for key in order]
+
+
 class SSEWorker(threading.Thread):
     """Фоновый поток для мгновенного получения задач и вопросов по SSE."""
     def __init__(self, server_url: str, session_token: str, user_login: str, only_mine: bool, out_queue: queue.Queue):
@@ -839,6 +870,7 @@ class SSEWorker(threading.Thread):
     def run(self):
         query = urlencode({
             "only_mine": "true" if self.only_mine else "false",
+            "delta": "1",
         })
         url = f"{self.server_url}/api/events?{query}"
 
@@ -853,6 +885,7 @@ class SSEWorker(threading.Thread):
                 )
                 with _open_request(req, timeout=30) as resp:
                     self._active_resp = resp
+                    snapshot = None
                     self.out_queue.put(("status", True, f"Онлайн: {self.user_login}"))
                     for raw_line in resp:
                         if self._stop_event.is_set():
@@ -862,12 +895,20 @@ class SSEWorker(threading.Thread):
                             payload_str = line[5:].strip()
                             try:
                                 payload = json.loads(payload_str)
+                                snapshot = reconstruct_sse_tasks(snapshot, payload)
+                                # The UI mutates task fields optimistically; keep the wire base independent.
+                                payload["tasks"] = copy.deepcopy(snapshot)
+                                payload["type"] = "sync"
                                 self.out_queue.put(("sync", payload))
-                            except json.JSONDecodeError:
-                                pass
+                            except (ValueError, KeyError, TypeError, AttributeError):
+                                # Reconnect to obtain a new authoritative full snapshot.
+                                break
+                if not self._stop_event.is_set():
+                    self.out_queue.put(("status", False, "Связь прервана — переподключение..."))
             except HTTPError as err:
                 if err.code == 401:
                     self.out_queue.put(("status", False, "Сессия истекла — войдите снова"))
+                    break  # Only a new login can replace the invalid token.
                 else:
                     self.out_queue.put(("status", False, f"Ошибка доступа ({err.code})"))
             except (URLError, OSError, TimeoutError, socket.timeout):
@@ -1102,8 +1143,9 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
 
 
 def watch_activation(win, event, show):
-    if event is None:
+    if event is None or getattr(win, "_poryadok_activation_watched", False):
         return
+    win._poryadok_activation_watched = True
     def check():
         if ctypes.windll.kernel32.WaitForSingleObject(ctypes.c_void_p(event), 0) == 0:
             show()
@@ -2319,10 +2361,12 @@ def glyph(name, color=MUTED, bg=BG, scale: float = 1.0):
 
 
 class DesktopTaskWidget:
-    def __init__(self, root: tk.Tk, cfg: Dict[str, Any]):
+    CARD_PAGE_SIZE = 100
+
+    def __init__(self, root: tk.Tk, cfg: Dict[str, Any], *, load_cached_tasks: bool = True):
         self.root = root
         self.cfg = cfg
-        self.tasks: List[Dict[str, Any]] = load_cache()
+        self.tasks: List[Dict[str, Any]] = load_cache() if load_cached_tasks else []
         self.users: List[Dict[str, Any]] = []
         self.departments: List[Dict[str, Any]] = []
         self.user_role: str = str(cfg.get("user_role") or "employee")
@@ -2361,7 +2405,11 @@ class DesktopTaskWidget:
         self._modal_open = False
         self.pending = set()
         self.cards = {}
+        self._card_page = 0
+        self._card_page_context = None
+        self._card_page_count = 1
         self.closing = False
+        self._after_ids = set()
         self._net_queue: queue.Queue = queue.Queue()
         self.worker: Optional[SSEWorker] = None
         self.open_q_dialog: Optional[TaskQuestionsDialog] = None
@@ -2386,20 +2434,48 @@ class DesktopTaskWidget:
         self._setup_tray()
         self._apply_alpha()
         self._update_alpha()
-        self.root.after(15000, self._check_accent)
+        self._after(15000, self._check_accent)
         self._apply_pin_mode()
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
-        self.root.after(150, lambda: (
+        self._after(150, lambda: (
             apply_win11_round_corners(self.root),
             apply_win11_dark_titlebar(self.root, self.theme == "dark"),
             apply_win_window_icon(self.root, ICON_FILE),
         ))
         self._start_sync()
-        self.root.after(150, self._poll_net_queue)
-        self.root.after(1800000, self._schedule_deadline_check)
-        self.root.after(6000, lambda: self._check_for_updates(silent=True))
+        self._after(150, self._poll_net_queue)
+        self._after(1800000, self._schedule_deadline_check)
+        self._after(6000, lambda: self._check_for_updates(silent=True))
+
+    def _after(self, delay, callback):
+        # A previous account must never run Tk callbacks on the reused root.
+        if self.closing:
+            return None
+        def run():
+            self._after_ids.discard(handle)
+            if not self.closing:
+                callback()
+        handle = self.root.after(delay, run)
+        self._after_ids.add(handle)
+        return handle
+
+    def _cancel_after(self, handle):
+        if handle in self._after_ids:
+            self._after_ids.discard(handle)
+            self.root.after_cancel(handle)
+
+    def _close_session_ui(self):
+        self.closing = True
+        for handle in list(self._after_ids):
+            self._cancel_after(handle)
+        for sequence in ("<Configure>", "<Control-MouseWheel>", "<F6>", "<Control-f>", "<F10>"):
+            self.root.unbind(sequence)
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker = None
+        self.tray.stop()
 
     def _headers(self) -> Dict[str, str]:
         token = self.cfg.get("session_token", "")
@@ -2559,8 +2635,8 @@ class DesktopTaskWidget:
 
     def _search_changed(self, *_):
         if self.search_job:
-            self.root.after_cancel(self.search_job)
-        self.search_job = self.root.after(180, self._render_tasks)
+            self._cancel_after(self.search_job)
+        self.search_job = self._after(180, self._render_tasks)
 
     def _pack_view(self):
         self.tasks_scroll.pack_forget()
@@ -2747,8 +2823,8 @@ class DesktopTaskWidget:
     def _resize_window(self, event):
         if event.widget is self.root:
             if self.geom_job:
-                self.root.after_cancel(self.geom_job)
-            self.geom_job = self.root.after(500, self._remember_geometry)
+                self._cancel_after(self.geom_job)
+            self.geom_job = self._after(500, self._remember_geometry)
 
     def _remember_geometry(self):
         w = self.root
@@ -2777,15 +2853,15 @@ class DesktopTaskWidget:
     def _update_alpha(self):
         if not self._modal_open and self.cfg["dynamic"]:
             self._apply_alpha()
-        self.root.after(180, self._update_alpha)
+        self._after(180, self._update_alpha)
 
     def _manual_alpha(self, raw):
         self.cfg["dynamic"] = False
         self.cfg["wide_alpha" if self.wide else "compact_alpha"] = int(float(raw))
         self._apply_alpha()
         if self.alpha_save:
-            self.root.after_cancel(self.alpha_save)
-        self.alpha_save = self.root.after(300, lambda: save_config(self.cfg))
+            self._cancel_after(self.alpha_save)
+        self.alpha_save = self._after(300, lambda: save_config(self.cfg))
 
     def _wheel_alpha(self, event):
         key = self._alpha_key()
@@ -2796,7 +2872,7 @@ class DesktopTaskWidget:
 
     def _check_accent(self):
         self._paint_accent()
-        self.root.after(15000, self._check_accent)
+        self._after(15000, self._check_accent)
 
     def _paint_accent(self):
         accent = system_color(self.cfg)
@@ -3099,7 +3175,7 @@ class DesktopTaskWidget:
     def _poll_net_queue(self):
         if self.closing:
             return
-        self.root.after(75, self._poll_net_queue)
+        self._after(75, self._poll_net_queue)
         if self.root.state() == "withdrawn" and not self.tray.ready.is_set():
             self.show_window()
         latest = None
@@ -3218,7 +3294,7 @@ class DesktopTaskWidget:
             self._check_deadline_reminders()
         finally:
             if not self.closing:
-                self.root.after(1800000, self._schedule_deadline_check)
+                self._after(1800000, self._schedule_deadline_check)
 
     def _check_deadline_reminders(self):
         if not self.cfg.get("notifications_enabled", True) or not self.tasks:
@@ -3341,7 +3417,7 @@ class DesktopTaskWidget:
             ver = str(ev.get("version", "") or "")
             if ver and _parse_version(ver) > _parse_version(CLIENT_VERSION):
                 # SSE is only a wake-up hint; never display an unsigned release.
-                self.root.after(1500, lambda: self._check_for_updates(silent=True))
+                self._after(1500, lambda: self._check_for_updates(silent=True))
 
     def _on_scope_toggled(self):
         self.cfg["only_mine"] = self.only_mine_var.get()
@@ -3360,38 +3436,13 @@ class DesktopTaskWidget:
             return
         self._modal_open = True
         try:
-            old_token = self.cfg.get("session_token", "")
-            old_url = self.cfg.get("server_url", "").rstrip("/")
             dlg = LoginSettingsDialog(self.root, self.cfg)
             self.root.wait_window(dlg)
-            if dlg.result:
-                if old_token and old_url and old_token != dlg.result.get("session_token"):
-                    threading.Thread(
-                        target=lambda: http_request("POST", f"{old_url}/api/logout", {"Authorization": f"Bearer {old_token}"}, timeout=4),
-                        daemon=True,
-                    ).start()
-                bump_cache_session_generation()
-                self.cfg.update(dlg.result)
-                self.tasks = []
-                self.users = []
-                self.departments = []
-                self.user_role = str(self.cfg.get("user_role") or "employee")
-                self.user_department_id = self.cfg.get("user_department_id")
-                self.is_admin = False
-                self.review_enabled = False
-                self.active_filter = ("status", "all")
-                self.query.set("")
-                self.tasks_scroll.clear()
-                self.cards.clear()
-                self.menu.entryconfigure("Только мои задачи", state="normal")
-                save_cache([])
-                self._refresh_all()
-                save_config(self.cfg)
-                self.only_mine_var.set(bool(self.cfg.get("only_mine", True)))
-                self._update_user_label()
-                self._start_sync()
+            settings = dlg.result
         finally:
             self._modal_open = False
+        if settings:
+            self._replace_session(settings)
 
     def _open_add_dialog(self):
         if "add" in self.pending:
@@ -4683,7 +4734,7 @@ class DesktopTaskWidget:
         menu.add_separator()
         del_label = "Удалить…" if task.get("is_personal") else "В архив…"
         menu.add_command(label=del_label, command=lambda: self._delete_task(task["id"]))
-        menu.bind("<Unmap>", lambda e: self.root.after(250, menu.destroy))
+        menu.bind("<Unmap>", lambda e: self._after(250, menu.destroy))
         menu.tk_popup(*self.root.winfo_pointerxy())
 
     def _delete_task(self, task_id):
@@ -4786,6 +4837,18 @@ class DesktopTaskWidget:
                 card.destroy()
             self._fill_table(items)
             return
+        context = (self.active_filter, query, sel_iso if self.active_filter is None else None,
+                   self.is_admin, bool(self.cfg.get("only_mine", True)))
+        if context != self._card_page_context:
+            self._card_page_context = context
+            self._card_page = 0
+        total = len(items)
+        self._card_page_count = max(1, (total + self.CARD_PAGE_SIZE - 1) // self.CARD_PAGE_SIZE)
+        self._card_page = min(self._card_page, self._card_page_count - 1)
+        first = self._card_page * self.CARD_PAGE_SIZE
+        items = items[first:first + self.CARD_PAGE_SIZE]
+        if self._card_page_count > 1:
+            self._card_pager(panel.inner, first, len(items), total)
         visible = {task["id"] for task in items}
         for tid, (_, card) in previous.items():
             if tid not in visible:
@@ -4813,6 +4876,30 @@ class DesktopTaskWidget:
             self.cards[tid] = (task, card)
             if tid in self.pending:
                 self._set_busy(tid, "disabled")
+
+        if self._card_page_count > 1:
+            self._card_pager(panel.inner, first, len(items), total)
+
+    def _card_pager(self, parent, first, count, total):
+        frame = tk.Frame(parent, bg=self.pal["bg"])
+        frame.pack(fill="x", pady=6)
+        for delta, label, side, enabled in (
+            (-1, "‹ Назад", "left", self._card_page > 0),
+            (1, "Далее ›", "right", self._card_page + 1 < self._card_page_count),
+        ):
+            tk.Button(frame, text=label, command=lambda d=delta: self._change_card_page(d),
+                      state="normal" if enabled else "disabled", font=FONT_SMALL_BOLD,
+                      cursor="hand2", relief="flat", bg=self.pal["surface"],
+                      fg=self.pal["ink"], padx=8).pack(side=side)
+        tk.Label(frame, text=f"{first + 1}–{first + count} из {total}",
+                 font=FONT_SMALL, bg=self.pal["bg"], fg=self.pal["muted"]).pack(expand=True)
+
+    def _change_card_page(self, delta):
+        page = max(0, min(self._card_page_count - 1, self._card_page + delta))
+        if page != self._card_page:
+            self._card_page = page
+            self._render_tasks()
+            self.tasks_scroll.canvas.yview_moveto(0)
 
     def _add_task_card(self, parent, task: Dict[str, Any]):
         p = self.pal
@@ -5090,42 +5177,43 @@ class DesktopTaskWidget:
             parent=self.root,
         ):
             return
-        # Best-effort server logout in background
+        self._replace_session()
+
+    def _replace_session(self, settings=None):
+        """End the old widget lifetime before opening a different account/server."""
         tok = self.cfg.get("session_token", "")
         srv_url = self.cfg.get("server_url", "").rstrip("/")
-        if tok and srv_url:
-            threading.Thread(
-                target=lambda: http_request("POST", f"{srv_url}/api/logout", {"Authorization": f"Bearer {tok}"}, timeout=4),
-                daemon=True,
-            ).start()
+        new_token = (settings or {}).get("session_token", "")
+        new_url = (settings or {}).get("server_url", "").rstrip("/")
+        if tok and srv_url and (tok != new_token or srv_url != new_url):
+            def logout():
+                try:
+                    http_request("POST", f"{srv_url}/api/logout", {"Authorization": f"Bearer {tok}"}, timeout=4)
+                except Exception:
+                    pass
+            threading.Thread(target=logout, daemon=True).start()
         self._remember_geometry()
-        self.closing = True
-        if self.worker is not None:
-            self.worker.stop()
-            self.worker = None
-        if self.open_q_dialog is not None and self.open_q_dialog.winfo_exists():
-            try:
-                self.open_q_dialog.destroy()
-            except Exception:
-                pass
-        self.tray.stop()
-        for k in ("session_token", "user_login", "user_full_name", "user_role", "user_id"):
-            self.cfg[k] = "" if k != "user_id" else None
+        self._close_session_ui()
+        # A fresh widget owns independent queues, timers and a fresh account state.
+        # Old async workers can only enqueue on their old, closed widget instance.
+        cfg = dict(self.cfg)
+        for key in ("session_token", "user_login", "user_full_name", "user_role", "user_id", "user_department_id"):
+            cfg.pop(key, None)
+        cfg.update(settings or {})
+        cfg.setdefault("session_token", "")
+        cfg.setdefault("user_login", "")
+        cfg.setdefault("user_full_name", "")
+        cfg.setdefault("user_role", "employee")
         bump_cache_session_generation()
-        save_config(self.cfg)
+        save_config(cfg)
         save_cache([])
         for child in list(self.root.winfo_children()):
-            try:
-                child.destroy()
-            except Exception:
-                pass
-        try:
-            delattr(self.root, "app")
-        except Exception:
-            pass
+            child.destroy()
+        if hasattr(self.root, "app"):
+            del self.root.app
         self.root.attributes("-alpha", 1.0)
         self.root.attributes("-topmost", False)
-        start_client(self.root, self.cfg, getattr(self.root, "_activate_event", None))
+        start_client(self.root, cfg, getattr(self.root, "_activate_event", None))
 
     def _quit_app(self):
         if self.pending:
@@ -5133,10 +5221,7 @@ class DesktopTaskWidget:
             return
         self._remember_geometry()
         save_config(self.cfg)
-        self.closing = True
-        if self.worker is not None:
-            self.worker.stop()
-        self.tray.stop()
+        self._close_session_ui()
         self.root.destroy()
 
 
@@ -5176,7 +5261,8 @@ def start_client(root, cfg, event=None):
             for child in root.winfo_children():
                 child.destroy()
             root.resizable(True, True)
-        root.app = DesktopTaskWidget(root, cfg)
+        root.resizable(True, True)
+        root.app = DesktopTaskWidget(root, cfg, load_cached_tasks=False)
         root.after_idle(root.app.show_window)
 
     def activate():
@@ -5210,6 +5296,8 @@ def start_client(root, cfg, event=None):
                 root.iconbitmap(ICON_FILE)
             except Exception:
                 pass
+        root.minsize(1, 1)
+        root.geometry("")
         root.resizable(False, False)
         _populate_login_form(root, cfg, open_widget)
 

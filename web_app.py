@@ -438,7 +438,8 @@ APP_JS = r"""(() => {
   function connectSSE() {
     closeSSE();
     if (!state.user || typeof EventSource === 'undefined') return;
-    const url = '/api/events?only_mine=false';
+    const url = '/api/events?only_mine=false&delta=1';
+    let snapshot = null;
     const es = new EventSource(url);
     state.sseSource = es;
 
@@ -448,15 +449,46 @@ APP_JS = r"""(() => {
     };
     es.onmessage = (ev) => {
       try {
-        applySsePayload(JSON.parse(ev.data));
-      } catch (_) {}
+        const payload = JSON.parse(ev.data);
+        snapshot = reconstructSseTasks(snapshot, payload);
+        // Keep a connection-local authoritative base; UI edits may mutate state.tasks.
+        const tasks = typeof structuredClone === 'function' ? structuredClone(snapshot) : JSON.parse(JSON.stringify(snapshot));
+        applySsePayload(Object.assign({}, payload, { type: 'sync', tasks }));
+      } catch (_) {
+        es.close();
+        state.sseConnected = false;
+        updateLiveBadge();
+        setTimeout(() => { if (state.user && state.sseSource === es) connectSSE(); }, 500);
+      }
     };
     es.onerror = () => {
+      snapshot = null;
       state.sseConnected = false;
       updateLiveBadge();
       // A revoked/expired cookie can make EventSource stop reconnecting.
       if (state.user) api('/api/me').catch(() => {});
     };
+  }
+
+  function reconstructSseTasks(previous, payload) {
+    if (payload.type !== 'delta') {
+      if (!Array.isArray(payload.tasks)) throw new Error('Missing SSE snapshot');
+      return payload.tasks;
+    }
+    if (!Array.isArray(previous) || !Array.isArray(payload.changed) || !Array.isArray(payload.removed)) {
+      throw new Error('Missing SSE delta base');
+    }
+    const tasks = new Map(previous.map(t => [t.id, t]));
+    for (const id of payload.removed) {
+      if (!tasks.delete(id)) throw new Error('Unknown SSE deletion');
+    }
+    for (const task of payload.changed) tasks.set(task.id, task);
+    const order = payload.order || Array.from(tasks.keys());
+    if (order.length !== tasks.size || new Set(order).size !== tasks.size || order.some(id => !tasks.has(id)) ||
+        (payload.total_visible !== undefined && payload.total_visible !== tasks.size)) {
+      throw new Error('Invalid SSE delta ordering');
+    }
+    return order.map(id => tasks.get(id));
   }
 
   function applySsePayload(payload) {
@@ -2147,8 +2179,8 @@ APP_JS = r"""(() => {
             <div class="field" style="background:var(--bg-subtle, rgba(148,163,184,.08));padding:10px 12px;border-radius:10px;">
               <label class="field-label" for="drawerCompletionRef">Реквизит выполнения (вносит исполнитель: № акта / № дела)</label>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input id="drawerCompletionRef" type="text" class="input" placeholder="Например: Акт №12 от 18.12.2026 / Дело №4-15" value="${esc(t.completion_ref || '')}" style="flex:1;min-width:160px;">
-                <button type="button" class="btn btn-secondary btn-sm" data-action="save-completion-ref" data-task-id="${esc(t.id)}">Сохранить</button>
+                <input id="drawerCompletionRef" type="text" class="input" placeholder="Например: Акт №12 от 18.12.2026 / Дело №4-15" value="${esc(t.completion_ref || '')}" ${t.archived ? 'readonly aria-readonly="true"' : ''} style="flex:1;min-width:160px;">
+                ${!t.archived ? `<button type="button" class="btn btn-secondary btn-sm" data-action="save-completion-ref" data-task-id="${esc(t.id)}">Сохранить</button>` : ''}
                 ${(canStartOrSubmit(t) && !t.archived) ? `<button type="button" class="btn btn-primary btn-sm" data-action="save-and-submit-ref" data-task-id="${esc(t.id)}">${I.send}<span>Отправить</span></button>` : ''}
               </div>
             </div>

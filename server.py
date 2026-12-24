@@ -687,6 +687,27 @@ def parse_docx_tasks(file_bytes: bytes, period_override: str = "") -> List[Dict[
     return doc["tasks"]
 
 
+def sse_delta(previous: List[Dict[str, Any]], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Diff against the last snapshot actually written to this connection.
+
+    The broker continues queuing full snapshots, so skipped/coalesced queued events
+    never invalidate the receiver's base. A large change sends a full snapshot.
+    """
+    current = payload["tasks"]
+    before = {task["id"]: task for task in previous}
+    after = {task["id"]: task for task in current}
+    changed = [task for task in current if before.get(task["id"]) != task]
+    removed = [key for key in before if key not in after]
+    if changed or removed:
+        if len(changed) + len(removed) >= max(1, len(current) // 2):
+            return payload
+    result = {key: value for key, value in payload.items() if key != "tasks"}
+    result.update(type="delta", changed=changed, removed=removed)
+    if list(before) != list(after):
+        result["order"] = list(after)
+    return result
+
+
 class EventBroker:
     """Персонализированная рассылка SSE-снимков с соблюдением прав доступа."""
 
@@ -871,6 +892,9 @@ class EventBroker:
 
 
 class TaskHTTPServer(ThreadingHTTPServer):
+    # Bounded listen backlog for synchronized desktop reconnects; the separate
+    # MAX_CONNECTIONS semaphore still limits active workers. Default TCPServer backlog is 5.
+    request_queue_size = min(128, MAX_CONNECTIONS)
     daemon_threads = True
 
     def __init__(self, server_address: Tuple[str, int], store: SQLiteTaskStore,
@@ -961,6 +985,9 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, data: Any, *, session_cookie: Optional[str] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send_json_body(status, body, session_cookie=session_cookie)
+
+    def _send_json_body(self, status: int, body: bytes, *, session_cookie: Optional[str] = None) -> None:
         self.send_response(status)
         self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1148,7 +1175,12 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             archived_mode = qs.get("archived", ["active"])[0].lower()
             if archived_mode not in ("active", "only", "all"):
                 archived_mode = "active"
-            self._send_json(200, self.server.store.list_tasks_for_user(user, only_mine=only_mine, archived_mode=archived_mode))
+            try:
+                body = self.server.store.list_tasks_json_for_user(user, only_mine=only_mine, archived_mode=archived_mode)
+            except PermissionError as exc:
+                self._send_json(403, {"detail": str(exc)})
+                return
+            self._send_json_body(200, body)
             return
 
         if path == "/api/plans":
@@ -1295,21 +1327,22 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/events":
             only_mine = qs.get("only_mine", ["false"])[0].lower() == "true"
-            self._handle_sse(user, only_mine)
+            supports_delta = qs.get("delta", ["0"])[0] == "1"
+            self._handle_sse(user, only_mine, supports_delta)
             return
 
         self._send_json(404, {"detail": "Маршрут не найден"})
 
-    def _handle_sse(self, user: Dict[str, Any], only_mine: bool) -> None:
+    def _handle_sse(self, user: Dict[str, Any], only_mine: bool, supports_delta: bool = False) -> None:
         if not self.server._sse_connections.acquire(blocking=False):
             self._send_json(503, {"detail": "Слишком много подключений событий"})
             return
         try:
-            self._serve_sse(user, only_mine)
+            self._serve_sse(user, only_mine, supports_delta)
         finally:
             self.server._sse_connections.release()
 
-    def _serve_sse(self, user: Dict[str, Any], only_mine: bool) -> None:
+    def _serve_sse(self, user: Dict[str, Any], only_mine: bool, supports_delta: bool = False) -> None:
         self.send_response(200)
         self._send_security_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1326,12 +1359,16 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             if not self.server.store.get_user_by_token(token, touch=False):
                 return
             self._write_sse(initial)
+            previous = initial["tasks"] if supports_delta else []
+            del initial
             while True:
                 try:
                     payload = q.get(timeout=15)
                     if not self.server.store.get_user_by_token(token, touch=False):
                         break
-                    self._write_sse(payload)
+                    self._write_sse(sse_delta(previous, payload) if supports_delta else payload)
+                    if supports_delta:
+                        previous = payload["tasks"]
                 except queue.Empty:
                     if not self.server.store.get_user_by_token(token, touch=False):
                         break
@@ -1344,7 +1381,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             self.server.broker.unsubscribe(sub_id)
 
     def _write_sse(self, payload: Dict[str, Any]) -> None:
-        line = "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+        line = "data: " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n\n"
         self.wfile.write(line.encode("utf-8"))
         self.wfile.flush()
 

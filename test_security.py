@@ -1,5 +1,6 @@
 """Security regression tests, entirely local with temporary synthetic data."""
 import datetime
+from contextlib import closing
 import io
 import json
 import os
@@ -35,7 +36,7 @@ class SecurityRegressionTest(unittest.TestCase):
         self.employee_token, _ = self.store.authenticate('employee', 'fixture-employee')
 
     def test_hash_expiry_and_password_change_revocation(self):
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             tokens = [r[0] for r in c.execute('SELECT token FROM sessions')]
             self.assertNotIn(self.employee_token, tokens)
             self.assertIn(self.store._session_hash(self.employee_token), tokens)
@@ -44,7 +45,7 @@ class SecurityRegressionTest(unittest.TestCase):
         self.assertIsNone(self.store.get_user_by_token(self.employee_token))
         token, _ = self.store.authenticate('employee', 'fixture-employee', remember=True)
         self.assertIsNotNone(self.store.get_user_by_token(token))
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             old = (datetime.datetime.now() - datetime.timedelta(days=31)).strftime('%Y-%m-%d %H:%M:%S')
             c.execute('UPDATE sessions SET created_at=? WHERE token=?', (old, self.store._session_hash(token)))
         self.assertIsNone(self.store.get_user_by_token(token))
@@ -112,7 +113,7 @@ class SecurityRegressionTest(unittest.TestCase):
                 dest = os.path.join(self.tmp.name, 'restored.db')
                 with open(dest, 'wb') as f:
                     f.write(z.read(db_name))
-            with sqlite3.connect(dest) as conn:
+            with closing(sqlite3.connect(dest)) as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 0)
         finally:
             os.remove(path)

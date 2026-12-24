@@ -29,7 +29,7 @@ class LoginTest(unittest.TestCase):
         self.addCleanup(root.destroy)
         errors = []
         root.report_callback_exception = lambda *exc: errors.append(exc)
-        for name in ("save_cache", "save_config", "WindowsTrayIcon.start", "SSEWorker.start"):
+        for name in ("save_cache", "save_cache_async", "save_config", "WindowsTrayIcon.start", "SSEWorker.start"):
             mocked = patch("widget_client." + name)
             mocked.start()
             self.addCleanup(mocked.stop)
@@ -119,7 +119,7 @@ class ClientTest(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.errors = []
         self.root.report_callback_exception = lambda *exc: self.errors.append(exc)
-        for name in ("save_cache", "save_config", "WindowsTrayIcon.start", "SSEWorker.start",
+        for name in ("save_cache", "save_cache_async", "save_config", "WindowsTrayIcon.start", "SSEWorker.start",
                      "messagebox.showwarning", "messagebox.askyesno"):
             mock = patch("widget_client." + name)
             mock.start()
@@ -142,6 +142,68 @@ class ClientTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             self.root.update()
             time.sleep(.005)
+
+    def test_large_compact_list_paginates_and_searches_all_tasks(self):
+        app = self.app
+        tasks = [dict(id=str(n), title=f"Large list task {n}", date="2026-12-15", done=False)
+                 for n in range(250)]
+        with patch.object(client, "save_cache_async"):
+            app._handle_sync_payload({"tasks": tasks, "workflow": False})
+        self.assertEqual(len(app.tasks), 250)
+        self.assertEqual(len(app.cards), 100)
+        self.assertEqual(app._card_page_count, 3)
+        app._change_card_page(1)
+        self.assertEqual(set(app.cards), {str(n) for n in range(100, 200)})
+        app._change_card_page(1)
+        self.assertEqual(set(app.cards), {str(n) for n in range(200, 250)})
+        app.query.set("Large list task 249")
+        app._render_tasks()
+        self.assertEqual(set(app.cards), {"249"})
+        self.assertEqual(app._card_page, 0)
+        app.query.set("")
+        app._render_tasks()
+        self.assertEqual(len(app.cards), 100)
+        app._toggle_mode()
+        self.assertEqual(len(app.table.get_children()), 250)
+
+    def test_settings_session_rebuild_ignores_old_callback_and_disk_cache(self):
+        old = self.app
+        self.root.app = old
+        old.cfg.update({"session_token": "old-token", "user_login": "old", "user_id": 41,
+                        "user_department_id": 51})
+        old.users = [{"id": 41}]
+        stale = []
+        old._after(10, lambda: stale.append("timer"))
+        old._net_queue.put(("result", lambda: stale.append("network")))
+        settings = {"session_token": "new-token", "user_login": "new", "user_role": "employee",
+                    "server_url": "http://127.0.0.1:8000", "remember_login": False}
+        with patch.object(client, "LoginSettingsDialog") as dialog, \
+                patch.object(self.root, "wait_window"), \
+                patch.object(client, "http_request", return_value=(401, {})), \
+                patch.object(client, "load_cache", return_value=[{"id": "stale-private-task"}]) as cached:
+            dialog.return_value.result = settings
+            old._open_settings()
+            new = self.root.app
+            self.assertIsNot(old, new)
+            self.assertTrue(old.closing)
+            self.assertFalse(old._after_ids)
+            self.assertEqual(new.tasks, [])
+            self.assertEqual(new.users, [])
+            self.assertIsNone(new.cfg.get("user_id"))
+            self.assertIsNone(new.cfg.get("user_department_id"))
+            cached.assert_not_called()
+            self.assertEqual(new.cfg["user_login"], "new")
+            time.sleep(.17)
+            self.root.update()
+            self.assertEqual(stale, [])
+            new._replace_session()
+            self.assertFalse(hasattr(self.root, "app"))
+            self.assertFalse(new._after_ids)
+            self.assertFalse(self.root.bind("<F10>"))
+            self.assertTrue(self.root.bind("<Return>"))
+            time.sleep(.17)
+            self.root.update()
+            self.assertEqual(stale, [])
 
     def test_delayed_change(self):
         app = self.app
@@ -436,6 +498,31 @@ class ClientTest(unittest.TestCase):
 
 
 class ClientUnitSafetyTest(unittest.TestCase):
+    def test_config_recovers_invalid_json_and_saves_atomically_without_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "widget_config.json")
+            with patch.object(client, "CONFIG_FILE", path):
+                for invalid in (b"[]", b"42", b"{bad json", b"\xff"):
+                    with open(path, "wb") as file:
+                        file.write(invalid)
+                    self.assertEqual(client.load_config(), client.DEFAULT_CONFIG)
+                cfg = dict(client.DEFAULT_CONFIG, user_login="test-user", session_token="test-token")
+                client.save_config(cfg)
+                with open(path, "rb") as file:
+                    before = file.read()
+                self.assertNotIn(b"test-token", before)
+                self.assertEqual(json.loads(before)["user_login"], "test-user")
+                with patch.object(client.os, "replace", side_effect=OSError("test")):
+                    client.save_config(dict(cfg, user_login="different"))
+                with open(path, "rb") as file:
+                    self.assertEqual(file.read(), before)
+                self.assertFalse(os.path.exists(path + ".tmp"))
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump({"user_login": "old", "session_token": "legacy"}, file)
+                self.assertEqual(client.load_config()["session_token"], "")
+                with open(path, "r", encoding="utf-8") as file:
+                    self.assertNotIn("session_token", json.load(file))
+
     def test_cache_generation_blocks_stale_user_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache_file = os.path.join(tmp, "tasks_cache.json")
