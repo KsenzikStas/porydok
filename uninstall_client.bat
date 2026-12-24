@@ -7,20 +7,27 @@ echo   Удаление клиента «Порядок»
 echo ==============================================================
 echo.
 
-if "%INSTALL_DIR%"=="" set "INSTALL_DIR=C:\Poryadok"
-if not exist "%INSTALL_DIR%\PoryadokClient.exe" (
-    if exist "%LOCALAPPDATA%\Poryadok\PoryadokClient.exe" set "INSTALL_DIR=%LOCALAPPDATA%\Poryadok"
-)
-if not exist "%INSTALL_DIR%" (
-    if exist "%LOCALAPPDATA%\Poryadok" set "INSTALL_DIR=%LOCALAPPDATA%\Poryadok"
-)
+rem Prefer the explicit target or the installer directory. Never recurse/wipe user data.
+if "%INSTALL_DIR%"=="" if exist "%~dp0PoryadokClient.exe" set "INSTALL_DIR=%~dp0"
+if "%INSTALL_DIR%"=="" set "INSTALL_DIR=%LOCALAPPDATA%\Poryadok"
+if not exist "%INSTALL_DIR%\PoryadokClient.exe" goto :bad_dir
 
-if "%INSTALL_DIR%"=="" goto :done
-if "%INSTALL_DIR%"=="C:\" goto :bad_dir
-if "%INSTALL_DIR%"=="c:\" goto :bad_dir
-
-taskkill /IM PoryadokClient.exe /F >nul 2>nul
-ping -n 2 127.0.0.1 >nul
+set "TASKS_TMP=%TEMP%\poryadok_client_uninstall_%RANDOM%.txt"
+tasklist /FI "IMAGENAME eq PoryadokClient.exe" /NH /FO CSV > "%TASKS_TMP%" 2>nul
+if errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Не удалось проверить запущенные процессы.
+    if not "%SILENT_UNINSTALL%"=="1" pause
+    exit /b 1
+)
+find /I "PoryadokClient.exe" "%TASKS_TMP%" >nul
+if not errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Завершите приложение штатно и повторите удаление.
+    if not "%SILENT_UNINSTALL%"=="1" pause
+    exit /b 1
+)
+del /q "%TASKS_TMP%" >nul 2>nul
 
 set "VBS_TMP=%TEMP%\poryadok_rmlnk_%RANDOM%.vbs"
 > "%VBS_TMP%" echo Set sh = CreateObject("WScript.Shell")
@@ -33,22 +40,21 @@ set "VBS_TMP=%TEMP%\poryadok_rmlnk_%RANDOM%.vbs"
 cscript //nologo "%VBS_TMP%"
 del /f /q "%VBS_TMP%" >nul 2>nul
 
-del /f /q "%INSTALL_DIR%\PoryadokClient.exe" >nul 2>nul
-del /f /q "%INSTALL_DIR%\PoryadokClient.exe.old" >nul 2>nul
-del /f /q "%INSTALL_DIR%\PoryadokClient.exe.new" >nul 2>nul
-del /f /q "%INSTALL_DIR%\widget.ico" >nul 2>nul
-del /f /q "%INSTALL_DIR%\widget_config.json" >nul 2>nul
-del /f /q "%INSTALL_DIR%\tasks_cache.json" >nul 2>nul
-del /f /q "%INSTALL_DIR%\client_error.log" >nul 2>nul
+rem Delete only application files; preserve database, credentials, config, cache, backups.
+del /q "%INSTALL_DIR%\PoryadokClient.exe" >nul 2>nul
+if exist "%INSTALL_DIR%\PoryadokClient.exe" (
+    echo [ОШИБКА] Не удалось удалить EXE.
+    if not "%SILENT_UNINSTALL%"=="1" pause
+    exit /b 1
+)
+del /q "%INSTALL_DIR%\PoryadokClient.exe.old" >nul 2>nul
+del /q "%INSTALL_DIR%\PoryadokClient.exe.new" >nul 2>nul
+del /q "%INSTALL_DIR%\PoryadokClient.exe.previous" >nul 2>nul
+del /q "%INSTALL_DIR%\widget.ico" >nul 2>nul
 
-echo Удаляем папку программы и конфигурацию: %INSTALL_DIR%
-set "TARGET_DIR=%INSTALL_DIR%"
-cd /d "%TEMP%"
-start "" /b cmd /c "ping -n 2 127.0.0.1 >nul & rd /s /q "%TARGET_DIR%" >nul 2>nul"
-
-echo Ярлыки, конфиг пользователя и папка %INSTALL_DIR% удалены.
-if "%SILENT_UNINSTALL%"=="1" goto :done
-pause
+echo Программа удалена из %INSTALL_DIR%.
+echo Рабочие данные, конфигурация и резервные копии сохранены.
+if not "%SILENT_UNINSTALL%"=="1" pause
 goto :done
 
 :bad_dir

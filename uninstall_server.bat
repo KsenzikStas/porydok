@@ -7,20 +7,27 @@ echo   Удаление сервера «Порядок»
 echo ==============================================================
 echo.
 
-if "%INSTALL_DIR%"=="" set "INSTALL_DIR=C:\PoryadokServer"
-if not exist "%INSTALL_DIR%\PoryadokServer.exe" (
-    if exist "%LOCALAPPDATA%\PoryadokServer\PoryadokServer.exe" set "INSTALL_DIR=%LOCALAPPDATA%\PoryadokServer"
-)
-if not exist "%INSTALL_DIR%" (
-    if exist "%LOCALAPPDATA%\PoryadokServer" set "INSTALL_DIR=%LOCALAPPDATA%\PoryadokServer"
-)
+rem Prefer the explicit target or the installer directory. Never recurse/wipe user data.
+if "%INSTALL_DIR%"=="" if exist "%~dp0PoryadokServer.exe" set "INSTALL_DIR=%~dp0"
+if "%INSTALL_DIR%"=="" set "INSTALL_DIR=%LOCALAPPDATA%\PoryadokServer"
+if not exist "%INSTALL_DIR%\PoryadokServer.exe" goto :bad_dir
 
-if "%INSTALL_DIR%"=="" goto :done
-if "%INSTALL_DIR%"=="C:\" goto :bad_dir
-if "%INSTALL_DIR%"=="c:\" goto :bad_dir
-
-taskkill /IM PoryadokServer.exe /F >nul 2>nul
-ping -n 2 127.0.0.1 >nul
+set "TASKS_TMP=%TEMP%\poryadok_server_uninstall_%RANDOM%.txt"
+tasklist /FI "IMAGENAME eq PoryadokServer.exe" /NH /FO CSV > "%TASKS_TMP%" 2>nul
+if errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Не удалось проверить запущенные процессы.
+    if not "%SILENT_UNINSTALL%"=="1" pause
+    exit /b 1
+)
+find /I "PoryadokServer.exe" "%TASKS_TMP%" >nul
+if not errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Завершите приложение штатно и повторите удаление.
+    if not "%SILENT_UNINSTALL%"=="1" pause
+    exit /b 1
+)
+del /q "%TASKS_TMP%" >nul 2>nul
 
 set "VBS_TMP=%TEMP%\poryadok_srv_rmlnk_%RANDOM%.vbs"
 > "%VBS_TMP%" echo Set sh = CreateObject("WScript.Shell")
@@ -33,30 +40,20 @@ set "VBS_TMP=%TEMP%\poryadok_srv_rmlnk_%RANDOM%.vbs"
 cscript //nologo "%VBS_TMP%"
 del /f /q "%VBS_TMP%" >nul 2>nul
 
-del /f /q "%INSTALL_DIR%\PoryadokServer.exe" >nul 2>nul
-del /f /q "%INSTALL_DIR%\widget.ico" >nul 2>nul
-del /f /q "%INSTALL_DIR%\server_config.json" >nul 2>nul
-
-set "DEL_DATA=N"
-if "%SILENT_UNINSTALL%"=="1" set "DEL_DATA=Y"
-if not "%SILENT_UNINSTALL%"=="1" (
-    set /p "DEL_DATA=Удалить также папку сервера, базу данных и вложения (%INSTALL_DIR%)? [y/N]: "
+rem Delete only application files; preserve database, credentials, config, cache, backups.
+del /q "%INSTALL_DIR%\PoryadokServer.exe" >nul 2>nul
+if exist "%INSTALL_DIR%\PoryadokServer.exe" (
+    echo [ОШИБКА] Не удалось удалить EXE.
+    if not "%SILENT_UNINSTALL%"=="1" pause
+    exit /b 1
 )
+del /q "%INSTALL_DIR%\PoryadokServer.exe.old" >nul 2>nul
+del /q "%INSTALL_DIR%\PoryadokServer.exe.new" >nul 2>nul
+del /q "%INSTALL_DIR%\PoryadokServer.exe.previous" >nul 2>nul
+del /q "%INSTALL_DIR%\widget.ico" >nul 2>nul
 
-if /i "%DEL_DATA%"=="Y" goto :wipe_all
-if /i "%DEL_DATA%"=="Д" goto :wipe_all
-
-echo Исполняемый файл, конфиг и ярлыки сервера удалены из %INSTALL_DIR%.
-echo База данных (server_tasks.db) и вложения (server_uploads\) сохранены.
-if not "%SILENT_UNINSTALL%"=="1" pause
-goto :done
-
-:wipe_all
-echo Удаляем папку сервера и данные: %INSTALL_DIR%
-set "TARGET_DIR=%INSTALL_DIR%"
-cd /d "%TEMP%"
-start "" /b cmd /c "ping -n 2 127.0.0.1 >nul & rd /s /q "%TARGET_DIR%" >nul 2>nul"
-echo Сервер и папка %INSTALL_DIR% удалены.
+echo Программа удалена из %INSTALL_DIR%.
+echo Рабочие данные, конфигурация и резервные копии сохранены.
 if not "%SILENT_UNINSTALL%"=="1" pause
 goto :done
 

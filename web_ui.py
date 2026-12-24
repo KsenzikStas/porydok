@@ -7,6 +7,11 @@ from web_app import APP_JS
 from web_styles import APP_CSS
 
 UI_VERSION = "7.2.0"
+THEME_JS = """(function() {
+  var t = localStorage.getItem('tw_theme');
+  if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
+  document.documentElement.setAttribute('data-theme', t || 'light');
+})();"""
 
 
 def render_web_panel(online_count: int) -> str:
@@ -18,13 +23,7 @@ def render_web_panel(online_count: int) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Порядок</title>
   <link rel="stylesheet" href="/assets/app.css?v={UI_VERSION}">
-  <script>
-    (function() {{
-      var t = localStorage.getItem('tw_theme');
-      if (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
-      document.documentElement.setAttribute('data-theme', t || 'light');
-    }})();
-  </script>
+  <script src="/assets/theme.js?v={UI_VERSION}"></script>
 </head>
 <body data-online="{safe_cnt}">
   <div id="app"></div>
@@ -34,4 +33,4 @@ def render_web_panel(online_count: int) -> str:
 </html>"""
 
 
-__all__ = ["APP_CSS", "APP_JS", "UI_VERSION", "render_web_panel"]
+__all__ = ["APP_CSS", "APP_JS", "THEME_JS", "UI_VERSION", "render_web_panel"]

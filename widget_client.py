@@ -3,27 +3,68 @@ from __future__ import annotations
 import calendar
 import ctypes
 import datetime
-import hashlib
+import ipaddress
 import json
 import os
 import platform
 import queue
 import socket
+import ssl
 import sys
 import threading
 import time
 import traceback
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-_DIRECT_OPENER = build_opener(ProxyHandler({}))
+import update_security
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _validate_server_url(url: str) -> None:
+    """Never transmit credentials over insecure LAN HTTP or via userinfo."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        _ = parsed.port  # reject malformed port
+        if not host or parsed.username is not None or parsed.password is not None:
+            raise ValueError
+        if parsed.scheme == "https":
+            return
+        if parsed.scheme == "http" and ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass
+    raise URLError("Используйте HTTPS для подключения по сети (HTTP разрешён только на 127.0.0.1).")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # urllib otherwise forwards Authorization to redirects; refuse all.
+        raise HTTPError(req.full_url, code, "Перенаправление запрещено", headers, fp)
+
+
+@lru_cache(maxsize=1)
+def _secure_opener(ca_path: str):
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if hasattr(context, "hostname_checks_common_name"):
+        context.hostname_checks_common_name = False
+    if os.path.isfile(ca_path):
+        context.load_verify_locations(cafile=ca_path)
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context), _NoRedirect())
+
+
+def _open_request(req: Request, timeout: int):
+    _validate_server_url(req.full_url)
+    return _secure_opener(os.path.join(BASE_DIR, "poryadok_ca.pem")).open(req, timeout=timeout)
+
 
 APP_NAME = "Порядок"
 APP_USER_MODEL_ID = "Poryadok.DesktopClient"
@@ -47,7 +88,8 @@ def _parse_version(ver: str) -> Tuple[int, ...]:
 def _cleanup_old_exe() -> None:
     if not getattr(sys, "frozen", False):
         return
-    for suffix in (".old", ".new"):
+    # Keep .old as a known prior release for manual rollback if the next boot fails.
+    for suffix in (".new",):
         p = sys.executable + suffix
         if os.path.exists(p):
             try:
@@ -152,15 +194,24 @@ def load_config() -> Dict[str, Any]:
                 cfg.update(json.load(f))
         except (OSError, json.JSONDecodeError):
             pass
+    # Old versions persisted raw session credentials. Force a fresh login and
+    # scrub the legacy file immediately without changing the saved preferences.
+    legacy_secret = cfg.get("session_token") or cfg.get("api_token")
+    cfg["session_token"] = ""
+    cfg.pop("api_token", None)
+    if legacy_secret:
+        save_config(cfg)
     return cfg
 
 
 def save_config(cfg: Dict[str, Any]):
     try:
         to_save = dict(cfg)
-        if not to_save.get("remember_login", True):
-            to_save["session_token"] = ""
+        # Session tokens are process-memory only on every platform.
+        to_save.pop("session_token", None)
         to_save.pop("api_token", None)
+        if not to_save.get("remember_login", True):
+            to_save["user_login"] = ""
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(to_save, f, ensure_ascii=False, indent=2)
     except OSError:
@@ -688,7 +739,7 @@ def http_request(
 
     req = Request(url, data=data, headers=hdrs, method=method)
     try:
-        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+        with _open_request(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw else {})
     except HTTPError as err:
@@ -703,10 +754,10 @@ def http_request(
 def http_download(url: str, headers: Dict[str, str], timeout: int = 30) -> Tuple[int, bytes]:
     req = Request(url, headers=dict(headers), method="GET")
     try:
-        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
+        with _open_request(req, timeout=timeout) as resp:
+            return resp.status, resp.read(update_security.MAX_EXE_BYTES + 1)
     except HTTPError as err:
-        return err.code, err.read()
+        return err.code, err.read(4096)
 
 
 def http_download_to_file(
@@ -721,7 +772,7 @@ def http_download_to_file(
     req = Request(url, headers=dict(headers), method="GET")
     part_path = save_path + ".part"
     try:
-        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+        with _open_request(req, timeout=timeout) as resp:
             status = int(resp.status)
             if status != 200:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -800,7 +851,7 @@ class SSEWorker(threading.Thread):
                         "Authorization": f"Bearer {self.session_token}",
                     },
                 )
-                with _DIRECT_OPENER.open(req, timeout=30) as resp:
+                with _open_request(req, timeout=30) as resp:
                     self._active_resp = resp
                     self.out_queue.put(("status", True, f"Онлайн: {self.user_login}"))
                     for raw_line in resp:
@@ -915,7 +966,7 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
 
     tk.Checkbutton(
         wrap,
-        text="Запомнить вход на этом ПК",
+        text="Запомнить имя пользователя (не пароль)",
         variable=remember_var,
         bg="#FFFFFF", fg="#374151", font=FONT_SMALL, activebackground="#FFFFFF",
     ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 12))
@@ -979,7 +1030,12 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
             messagebox.showwarning("Пароль", "Введите пароль учётной записи.", parent=win)
             return
         if not url:
-            messagebox.showwarning("Сервер", "Укажите адрес сервера (например http://192.168.1.50:8000).", parent=win)
+            messagebox.showwarning("Сервер", "Укажите адрес сервера (например https://192.168.1.50:8000).", parent=win)
+            return
+        try:
+            _validate_server_url(url)
+        except URLError as exc:
+            messagebox.showwarning("Сервер", str(exc.reason), parent=win)
             return
 
         set_inputs_busy(True)
@@ -990,7 +1046,7 @@ def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
                     "POST",
                     f"{url}/api/login",
                     {},
-                    json_body={"login": login, "password": password, "remember": remember},
+                    json_body={"login": login, "password": password, "remember": False},
                     timeout=8,
                 )
                 login_q.put(("ok", sc, resp_data))
@@ -3284,7 +3340,7 @@ class DesktopTaskWidget:
         elif kind == "client_update_available":
             ver = str(ev.get("version", "") or "")
             if ver and _parse_version(ver) > _parse_version(CLIENT_VERSION):
-                self._send_notification("Доступно обновление", f"{APP_NAME} v{ver}")
+                # SSE is only a wake-up hint; never display an unsigned release.
                 self.root.after(1500, lambda: self._check_for_updates(silent=True))
 
     def _on_scope_toggled(self):
@@ -4015,16 +4071,28 @@ class DesktopTaskWidget:
         headers = self._headers()
 
         def work():
-            st, data = http_request("GET", url, headers, timeout=10)
+            release = None
+            err_msg = ""
+            try:
+                st, data = http_request("GET", url, headers, timeout=10)
+                if st == 200 and isinstance(data, dict) and data.get("available"):
+                    release = update_security.verify_info(data, os.path.join(BASE_DIR, update_security.PUBLIC_KEY_FILENAME), arch)
+            except Exception as exc:
+                st, data = 0, {}
+                err_msg = str(exc)
 
             def done():
                 self._update_checking = False
+                if err_msg:
+                    if not silent:
+                        messagebox.showwarning("Обновление", err_msg, parent=self.root)
+                    return
                 if st != 200 or not isinstance(data, dict):
                     if not silent:
                         messagebox.showwarning("Обновление", "Не удалось проверить обновления на сервере.", parent=self.root)
                     return
-                srv_ver = str(data.get("version") or "")
-                if not data.get("available") or _parse_version(srv_ver) <= _parse_version(CLIENT_VERSION):
+                srv_ver = release["version"] if release else ""
+                if not release or update_security.version_tuple(srv_ver) <= update_security.version_tuple(CLIENT_VERSION):
                     if not silent:
                         messagebox.showinfo(
                             "Обновление",
@@ -4035,7 +4103,7 @@ class DesktopTaskWidget:
                 if silent and getattr(self, "_prompted_update_ver", "") == srv_ver:
                     return
                 self._prompted_update_ver = srv_ver
-                notes = str(data.get("notes") or "").strip()
+                notes = release["notes"].strip()
                 notes_block = f"\n\nИзменения:\n{notes}" if notes else ""
                 if messagebox.askyesno(
                     "Доступно обновление",
@@ -4050,8 +4118,7 @@ class DesktopTaskWidget:
         threading.Thread(target=work, daemon=True).start()
 
     def _download_and_apply_update(self, info: Dict[str, Any]):
-        arch = str(info.get("arch") or _client_arch())
-        expected_sha = str(info.get("sha256") or "").lower()
+        arch = _client_arch()
         srv_ver = str(info.get("version") or "")
         url = f"{self.cfg['server_url'].rstrip('/')}/api/client/update/download?arch={arch}"
         headers = self._headers()
@@ -4059,14 +4126,13 @@ class DesktopTaskWidget:
 
         def work():
             try:
+                release = update_security.verify_info(info, os.path.join(BASE_DIR, update_security.PUBLIC_KEY_FILENAME), arch)
+                if update_security.version_tuple(release["version"]) <= update_security.version_tuple(CLIENT_VERSION):
+                    raise ValueError("Обновление не новее установленной версии")
                 st, raw = http_download(url, headers, timeout=120)
                 if st != 200 or not raw:
                     raise RuntimeError(f"Сервер вернул код {st}")
-                if not raw.startswith(b"MZ"):
-                    raise RuntimeError("Получен некорректный исполняемый файл")
-                actual_sha = hashlib.sha256(raw).hexdigest().lower()
-                if expected_sha and actual_sha != expected_sha:
-                    raise RuntimeError("Контрольная сумма SHA-256 не совпала (файл повреждён)")
+                update_security.verify_payload(raw, release)
                 err_msg = ""
             except Exception as exc:
                 raw = b""
@@ -4080,39 +4146,19 @@ class DesktopTaskWidget:
 
                 if getattr(sys, "frozen", False) and sys.platform == "win32":
                     exe_path = sys.executable
-                    new_path = exe_path + ".new"
-                    old_path = exe_path + ".old"
-                    try:
-                        with open(new_path, "wb") as f:
-                            f.write(raw)
-                        if os.path.exists(old_path):
-                            try:
-                                os.remove(old_path)
-                            except OSError:
-                                pass
-                        os.replace(exe_path, old_path)
-                        try:
-                            os.replace(new_path, exe_path)
-                        except OSError:
-                            os.replace(old_path, exe_path)
-                            raise
-                        # Release single-instance event before launching the new EXE
+                    def launch(path):
+                        # Release single-instance event before launching the verified EXE.
                         ev_handle = getattr(self.root, "_activate_event", None)
                         if ev_handle:
-                            try:
-                                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(ev_handle))
-                                self.root._activate_event = None
-                            except Exception:
-                                pass
-                        os.startfile(exe_path)
+                            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(ev_handle))
+                            self.root._activate_event = None
+                        os.startfile(path)
+
+                    try:
+                        update_security.replace_executable(exe_path, raw, launch)
                         self._quit_app()
                         return
                     except PermissionError:
-                        try:
-                            if os.path.exists(new_path):
-                                os.remove(new_path)
-                        except OSError:
-                            pass
                         messagebox.showinfo(
                             "Обновление",
                             "Нет прав на запись в текущую папку программы. Выберите папку для сохранения нового файла.",
@@ -5142,6 +5188,19 @@ def start_client(root, cfg, event=None):
             root.focus_force()
 
     watch_activation(root, event, activate)
+    try:
+        _validate_server_url(str(cfg.get("server_url", "")))
+    except URLError:
+        # Migration from old HTTP LAN address: keep login name, require a secure login.
+        cfg["session_token"] = ""
+        old_url = str(cfg.get("server_url", ""))
+        if old_url.startswith("http://"):
+            cfg["server_url"] = "https://" + old_url[len("http://"):]
+        else:
+            cfg["server_url"] = DEFAULT_CONFIG["server_url"]
+        bump_cache_session_generation()
+        save_config(cfg)
+        save_cache([])
     if cfg.get("user_login", "").strip() and cfg.get("session_token", "").strip():
         open_widget()
     else:

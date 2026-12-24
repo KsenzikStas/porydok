@@ -5,23 +5,27 @@ import datetime
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import os
 import queue
 import re
 import socket
+import ssl
 import sys
 import threading
+import time
 import traceback
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from storage import ConflictError, MANAGER_ROLES, MAX_ATTACHMENT_BYTES, RateLimitError, SQLiteTaskStore
-from web_ui import APP_CSS, APP_JS, render_web_panel
+from storage import ConflictError, MANAGER_ROLES, MAX_ATTACHMENT_BYTES, RateLimitError, SQLiteTaskStore, normalize_text
+from web_ui import APP_CSS, APP_JS, THEME_JS, render_web_panel
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -31,11 +35,12 @@ else:
 DB_FILE = os.path.join(BASE_DIR, "server_tasks.db")
 LEGACY_DATA_FILE = os.path.join(BASE_DIR, "server_tasks.json")
 CONFIG_FILE = os.path.join(BASE_DIR, "server_config.json")
-INITIAL_PWD_FILE = os.path.join(BASE_DIR, "initial_admin_password.txt")
 
 DEFAULT_SERVER_CONFIG = {
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "port": 8000,
+    "tls_certfile": "",
+    "tls_keyfile": "",
 }
 
 MONTH_MAP = {
@@ -55,6 +60,14 @@ MONTH_MAP = {
 
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 MAX_REQUEST_BYTES = MAX_ATTACHMENT_BYTES  # 50 MiB limit for attachments and DOCX uploads
+MAX_DOCX_XML_BYTES = 16 * 1024 * 1024
+MAX_DOCX_ENTRIES = 2048
+REQUEST_TIMEOUT_SECONDS = 30
+MAX_CONNECTIONS = 256
+MAX_SSE_CONNECTIONS = 192
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_ACCOUNT_LIMIT = 10
+LOGIN_IP_LIMIT = 120
 
 
 def load_server_config(path: str = CONFIG_FILE) -> Dict[str, Any]:
@@ -64,7 +77,7 @@ def load_server_config(path: str = CONFIG_FILE) -> Dict[str, Any]:
             with open(path, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
-                cfg.update({k: v for k, v in loaded.items() if k in ("host", "port")})
+                cfg.update({k: v for k, v in loaded.items() if k in DEFAULT_SERVER_CONFIG})
         except (OSError, json.JSONDecodeError):
             pass
     else:
@@ -474,11 +487,21 @@ def parse_docx_document(file_bytes: bytes, period_override: str = "") -> Dict[st
         raise ValueError("Файл не является корректным документом Word (.docx)") from exc
 
     with zf_ctx as zf:
-        if "word/document.xml" not in zf.namelist():
+        entries = zf.infolist()
+        if len(entries) > MAX_DOCX_ENTRIES or sum(e.file_size for e in entries) > MAX_REQUEST_BYTES * 4:
+            raise ValueError("Распакованный документ превышает допустимый размер")
+        documents = [e for e in entries if e.filename == "word/document.xml"]
+        if len(documents) != 1:
             raise ValueError("Файл не является корректным документом Word (.docx)")
-        xml_bytes = zf.read("word/document.xml")
+        if documents[0].file_size > MAX_DOCX_XML_BYTES:
+            raise ValueError("XML документа превышает допустимый размер")
+        with zf.open(documents[0]) as doc:
+            xml_bytes = doc.read(MAX_DOCX_XML_BYTES + 1)
+        if len(xml_bytes) > MAX_DOCX_XML_BYTES:
+            raise ValueError("XML документа превышает допустимый размер")
 
-    if b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
+    declarations = xml_bytes.replace(b"\x00", b"")
+    if b"<!DOCTYPE" in declarations or b"<!ENTITY" in declarations:
         raise ValueError("Документ содержит небезопасные XML-объявления")
     root = ET.fromstring(xml_bytes)
 
@@ -850,17 +873,66 @@ class EventBroker:
 class TaskHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, server_address: Tuple[str, int], store: SQLiteTaskStore):
+    def __init__(self, server_address: Tuple[str, int], store: SQLiteTaskStore,
+                 tls_context: Optional[ssl.SSLContext] = None):
         self.store = store
-        self.broker = EventBroker(store)
+        self.tls_context = tls_context
+        self._connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._sse_connections = threading.BoundedSemaphore(MAX_SSE_CONNECTIONS)
+        self._login_lock = threading.Lock()
+        self._login_attempts: Dict[Tuple[str, str], List[float]] = {}
         super().__init__(server_address, TaskRequestHandler)
+        self.broker = EventBroker(store)
+
+    def allow_login(self, login: str, ip: str) -> bool:
+        now = time.monotonic()
+        with self._login_lock:
+            cutoff = now - LOGIN_WINDOW_SECONDS
+            for key, times in list(self._login_attempts.items()):
+                fresh = [t for t in times if t > cutoff]
+                if fresh:
+                    self._login_attempts[key] = fresh
+                else:
+                    del self._login_attempts[key]
+            keys = (("account", normalize_text(login[:256])), ("ip", ip))
+            if any(len(self._login_attempts.get(k, [])) >= limit for k, limit in zip(keys, (LOGIN_ACCOUNT_LIMIT, LOGIN_IP_LIMIT))):
+                return False
+            # Bound memory even under many distinct bogus logins.
+            if len(self._login_attempts) >= 10000 and any(k not in self._login_attempts for k in keys):
+                return False
+            for k in keys:
+                self._login_attempts.setdefault(k, []).append(now)
+            return True
 
     def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
         try:
-            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-        super().process_request(request, client_address)
+            request.settimeout(REQUEST_TIMEOUT_SECONDS)
+            try:
+                request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            # Handshake in bounded worker, not in the accept loop.
+            if self.tls_context is not None:
+                request.settimeout(15)
+                try:
+                    request = self.tls_context.wrap_socket(request, server_side=True)
+                except OSError:
+                    self.shutdown_request(request)
+                    return
+                request.settimeout(REQUEST_TIMEOUT_SECONDS)
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
     def server_close(self) -> None:
         try:
@@ -885,14 +957,20 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
-    def _send_json(self, status: int, data: Any) -> None:
+    def _send_json(self, status: int, data: Any, *, session_cookie: Optional[str] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if status >= 400:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        if session_cookie is not None:
+            self.send_header("Set-Cookie", session_cookie)
         self.end_headers()
         self.wfile.write(body)
 
@@ -940,10 +1018,15 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
     def _read_body(self) -> bytes:
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+            raise ValueError("Недопустимый формат тела запроса")
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length < 0 or length > MAX_REQUEST_BYTES:
             raise ValueError("Размер тела запроса превышает допустимый предел")
-        return self.rfile.read(length) if length > 0 else b""
+        body = self.rfile.read(length) if length > 0 else b""
+        if len(body) != length:
+            raise ValueError("Тело запроса получено не полностью")
+        return body
 
     def _read_json(self) -> Dict[str, Any]:
         raw = self._read_body()
@@ -954,6 +1037,36 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Ожидался JSON-объект")
         return data
 
+    def _same_web_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        scheme = "https" if self.server.tls_context is not None else "http"
+        host = self.headers.get("Host", "")
+        return origin is None or bool(host and origin.lower() == f"{scheme}://{host}".lower())
+
+    def _web_request(self) -> bool:
+        # A custom header cannot be forged by a cross-origin HTML form; browsers
+        # require a CORS preflight for cross-origin JS, and this server permits no CORS.
+        return self.headers.get("X-Poryadok-Web") == "1" and self._same_web_origin()
+
+    def _cookie_name(self) -> str:
+        return "__Host-poryadok_session" if self.server.tls_context is not None else "poryadok_session"
+
+    def _session_cookie(self, token: str, *, remember: bool = False, clear: bool = False) -> str:
+        cookie = SimpleCookie()
+        name = self._cookie_name()
+        cookie[name] = token
+        morsel = cookie[name]
+        morsel["path"] = "/"
+        morsel["httponly"] = True
+        if self.server.tls_context is not None:
+            morsel["secure"] = True
+        if clear:
+            morsel["max-age"] = 0
+        elif remember:
+            morsel["max-age"] = 30 * 24 * 60 * 60
+        # Python 3.7 SimpleCookie does not yet know the SameSite attribute.
+        return morsel.OutputString() + "; SameSite=Strict"
+
     def _extract_token(self, qs: Optional[Dict[str, List[str]]] = None) -> str:
         auth = self.headers.get("Authorization", "")
         if auth.lower().startswith("bearer "):
@@ -961,9 +1074,16 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         hdr = self.headers.get("X-Session-Token", "").strip()
         if hdr:
             return hdr
-        if qs and "token" in qs:
-            return qs["token"][0].strip()
-        return ""
+        # Browser cookies are ambient authority: require a same-origin custom
+        # header for writes; EventSource and other reads need no query tokens.
+        if not self._same_web_origin() or (self.command not in ("GET", "HEAD") and not self._web_request()):
+            return ""
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        session = cookie.get(self._cookie_name())
+        return session.value if session else ""
 
     def _require_user(self, qs: Optional[Dict[str, List[str]]] = None) -> Optional[Dict[str, Any]]:
         token = self._extract_token(qs)
@@ -971,6 +1091,13 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         if not user:
             self._send_json(401, {"detail": "Требуется вход по логину и паролю"})
             return None
+        # All tabs share the browser cookie. Never let a tab still showing one
+        # user's UI mutate or fetch another user's data after a login elsewhere.
+        expected_user = self.headers.get("X-Poryadok-User")
+        if expected_user is not None or (self.command not in ("GET", "HEAD") and self._web_request()):
+            if expected_user != str(user["id"]):
+                self._send_json(401, {"detail": "Учётная запись изменилась. Обновите страницу и войдите снова."})
+                return None
         return user
 
     def do_GET(self) -> None:
@@ -984,6 +1111,10 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/assets/app.css":
             self._send_text(200, "text/css; charset=utf-8", APP_CSS, "no-cache")
+            return
+
+        if path == "/assets/theme.js":
+            self._send_text(200, "application/javascript; charset=utf-8", THEME_JS, "no-cache")
             return
 
         if path == "/assets/app.js":
@@ -1100,16 +1231,31 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
 
         m_arc = re.fullmatch(r"/api/tasks/([^/]+)/archive", path)
         if m_arc:
+            tmp_zip = ""
             try:
-                arc = self.server.store.build_task_archive(user, m_arc.group(1))
+                arc = self.server.store.build_task_archive_file(user, m_arc.group(1))
+                if arc is None:
+                    self._send_json(404, {"detail": "Задача не найдена"})
+                    return
+                arc_name, tmp_zip, arc_size = arc
             except PermissionError as exc:
                 self._send_json(403, {"detail": str(exc)})
                 return
-            if arc is None:
-                self._send_json(404, {"detail": "Задача не найдена"})
+            except (FileNotFoundError, ValueError) as exc:
+                self._send_json(409, {"detail": str(exc)})
                 return
-            arc_name, arc_bytes = arc
-            self._send_file(arc_name, "application/zip", arc_bytes)
+            except OSError:
+                self._send_json(500, {"detail": "Не удалось подготовить ZIP-архив"})
+                return
+            try:
+                self._send_file_stream(arc_name, "application/zip", tmp_zip, arc_size)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
             return
 
         m_att_dl = re.fullmatch(r"/api/attachments/([^/]+)", path)
@@ -1155,6 +1301,15 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"detail": "Маршрут не найден"})
 
     def _handle_sse(self, user: Dict[str, Any], only_mine: bool) -> None:
+        if not self.server._sse_connections.acquire(blocking=False):
+            self._send_json(503, {"detail": "Слишком много подключений событий"})
+            return
+        try:
+            self._serve_sse(user, only_mine)
+        finally:
+            self.server._sse_connections.release()
+
+    def _serve_sse(self, user: Dict[str, Any], only_mine: bool) -> None:
         self.send_response(200)
         self._send_security_headers()
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1162,20 +1317,30 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
 
+        token = self._extract_token()
         sub_id, q = self.server.broker.subscribe(user, only_mine)
         try:
+            if not self.server.store.get_user_by_token(token, touch=False):
+                return
             initial = self.server.broker.build_payload(user, only_mine)
+            if not self.server.store.get_user_by_token(token, touch=False):
+                return
             self._write_sse(initial)
             while True:
                 try:
                     payload = q.get(timeout=15)
+                    if not self.server.store.get_user_by_token(token, touch=False):
+                        break
                     self._write_sse(payload)
                 except queue.Empty:
+                    if not self.server.store.get_user_by_token(token, touch=False):
+                        break
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:
+            self.close_connection = True
             self.server.broker.unsubscribe(sub_id)
 
     def _write_sse(self, payload: Dict[str, Any]) -> None:
@@ -1189,6 +1354,9 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/api/login":
+            if self.headers.get("X-Poryadok-Web") == "1" and not self._web_request():
+                self._send_json(403, {"detail": "Недопустимый источник веб-запроса"})
+                return
             try:
                 body = self._read_json()
             except (ValueError, json.JSONDecodeError) as exc:
@@ -1197,24 +1365,42 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             login = str(body.get("login", "")).strip()
             password = str(body.get("password", ""))
             remember = bool(body.get("remember", False))
+            if not self.server.allow_login(login, self.client_address[0]):
+                self._send_json(429, {"detail": "Слишком много попыток входа. Повторите через 5 минут"})
+                return
             auth_res = self.server.store.authenticate(login, password, remember=remember)
             if not auth_res:
                 self._send_json(401, {"detail": "Неверный логин или пароль"})
                 return
             token, user = auth_res
-            self._send_json(200, {
-                "token": token,
+            response = {
                 "user": user,
                 "login": user["login"],
                 "is_admin": user["is_admin"],
                 "role": user["role"],
-            })
+            }
+            if self._web_request():
+                previous_token = self._extract_token()
+                if previous_token and previous_token != token:
+                    self.server.store.logout(previous_token)
+                self._send_json(200, response, session_cookie=self._session_cookie(token, remember=remember))
+            else:
+                response["token"] = token
+                self._send_json(200, response)
             return
 
         if path == "/api/logout":
             token = self._extract_token(qs)
+            if not token:
+                self._send_json(401, {"detail": "Требуется вход по логину и паролю"})
+                return
+            if self._web_request() and not self._require_user():
+                return
             self.server.store.logout(token)
-            self._send_json(200, {"ok": True})
+            if self._web_request():
+                self._send_json(200, {"ok": True}, session_cookie=self._session_cookie("", clear=True))
+            else:
+                self._send_json(200, {"ok": True})
             return
 
         user = self._require_user(qs)
@@ -1249,7 +1435,11 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                     full_name=str(body.get("full_name", "")),
                     role=str(body.get("role", "employee")),
                     department_id=body.get("department_id"),
+                    actor=user,
                 )
+            except PermissionError as exc:
+                self._send_json(403, {"detail": str(exc)})
+                return
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(400, {"detail": str(exc)})
                 return
@@ -1274,6 +1464,9 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/admin/client-update":
+            if user["role"] != "admin":
+                self._send_json(403, {"detail": "Публикация обновлений доступна только администратору"})
+                return
             arch = qs.get("arch", ["x64"])[0].strip().lower()
             version = qs.get("version", [""])[0].strip()
             notes = qs.get("notes", [""])[0].strip()
@@ -1596,7 +1789,10 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json()
-                updated_u = self.server.store.update_user(int(m_user.group(1)), body)
+                updated_u = self.server.store.update_user(int(m_user.group(1)), body, actor=user)
+            except PermissionError as exc:
+                self._send_json(403, {"detail": str(exc)})
+                return
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(400, {"detail": str(exc)})
                 return
@@ -1675,6 +1871,9 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 ok = self.server.store.delete_user(user, int(m_user_del.group(1)))
+            except PermissionError as exc:
+                self._send_json(403, {"detail": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"detail": str(exc)})
                 return
@@ -1718,23 +1917,47 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {outcome: task_id, "status": outcome})
 
 
+def _is_loopback_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     db_path: str = DB_FILE,
     legacy_json_path: Optional[str] = LEGACY_DATA_FILE,
     admin_password: Optional[str] = None,
+    tls_certfile: str = "",
+    tls_keyfile: str = "",
 ) -> Tuple[TaskHTTPServer, Optional[str], Dict[str, int]]:
+    if bool(tls_certfile) != bool(tls_keyfile):
+        raise ValueError("Укажите одновременно tls_certfile и tls_keyfile")
+    tls_context = None
+    if tls_certfile:
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls_context.load_cert_chain(tls_certfile, tls_keyfile)
+    elif not _is_loopback_host(host):
+        raise ValueError("Для доступа по сети настройте TLS (tls_certfile, tls_keyfile). HTTP разрешён только на 127.0.0.1.")
     store = SQLiteTaskStore(db_path, legacy_json_path=legacy_json_path)
-    generated_pwd = store.ensure_bootstrap(admin_password=admin_password)
-    migration = store.migrate_legacy_json()
-    httpd = TaskHTTPServer((host, port), store)
+    # Bind before creating the first admin, so a busy port cannot consume the
+    # one-time generated password before it can be displayed.
+    httpd = TaskHTTPServer((host, port), store, tls_context=tls_context)
+    try:
+        generated_pwd = store.ensure_bootstrap(admin_password=admin_password)
+        migration = store.migrate_legacy_json()
+    except Exception:
+        httpd.server_close()
+        raise
     return httpd, generated_pwd, migration
 
 
 def run_server() -> None:
     cfg = load_server_config()
-    host = str(cfg.get("host", "0.0.0.0"))
+    host = str(cfg.get("host", "127.0.0.1"))
     port = int(cfg.get("port", 8000))
     env_pwd = os.environ.get("TASKWIDGET_ADMIN_PASSWORD") or None
     httpd, generated_pwd, migration = create_server(
@@ -1743,17 +1966,15 @@ def run_server() -> None:
         db_path=DB_FILE,
         legacy_json_path=LEGACY_DATA_FILE,
         admin_password=env_pwd,
+        tls_certfile=os.path.join(BASE_DIR, str(cfg["tls_certfile"])) if cfg["tls_certfile"] else "",
+        tls_keyfile=os.path.join(BASE_DIR, str(cfg["tls_keyfile"])) if cfg["tls_keyfile"] else "",
     )
-    if generated_pwd:
-        try:
-            with open(INITIAL_PWD_FILE, "w", encoding="utf-8") as f:
-                f.write(f"login: admin\npassword: {generated_pwd}\n")
-        except OSError:
-            pass
     print("==============================================")
     print("  Сервер «Порядок» запущен (SQLite, офлайн)")
-    print(f"  Веб-панель: http://127.0.0.1:{port}")
-    print(f"  По сети:    http://<IP_ПК>:{port}")
+    if httpd.tls_context is not None:
+        print(f"  Веб-панель: https://<имя_или_IP_из_сертификата>:{port}")
+    else:
+        print(f"  Только локально (тест): http://127.0.0.1:{port}")
     print(f"  База БД:    {DB_FILE}")
     print(f"  Настройки:  {CONFIG_FILE}")
     if migration.get("migrated"):
@@ -1762,7 +1983,8 @@ def run_server() -> None:
             f"привязано {migration['bound']}, требуют привязки {migration['needs_binding']}"
         )
     if generated_pwd:
-        print(f"  [ПЕРВЫЙ ЗАПУСК] Создан admin / пароль сохранён в: {INITIAL_PWD_FILE}")
+        print(f"  [ПЕРВЫЙ ЗАПУСК] Логин: admin / одноразовый показ начального пароля: {generated_pwd}", flush=True)
+        print("  Смените начальный пароль после входа. Не сохраняйте вывод консоли в общедоступный журнал.")
     print("==============================================")
     try:
         httpd.serve_forever()

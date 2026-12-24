@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -822,58 +823,52 @@ class ServerRBACWorkflowTest(unittest.TestCase):
         self.assertIn("Дело №4-15, л. 23", doc_str)
         self.assertNotIn("Декабрьский отчёт", doc_str)
 
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI required to sign temporary test releases")
     def test_client_update_distribution_security_and_sha256(self):
         import hashlib
-        # Initially no update available
-        with urlopen(Request(f"{self.base}/api/client/update?arch=x64", headers={"Authorization": f"Bearer {self.emp_a_tok}"}), timeout=5) as resp:
-            info0 = json.loads(resp.read().decode("utf-8"))
-        self.assertFalse(info0["available"])
+        from test_update_security import fake_pe, make_keys, signed_release, package_release
+        import update_security
 
-        fake_exe = b"MZ" + (b"\x90" * 2048)
-        # Employee cannot upload client updates (403)
-        with self.assertRaises(HTTPError) as ctx:
-            urlopen(Request(
-                f"{self.base}/api/admin/client-update?arch=x64&version=6.9.0",
-                data=fake_exe,
-                headers={"Authorization": f"Bearer {self.emp_a_tok}", "Content-Type": "application/octet-stream"},
-                method="POST",
-            ), timeout=5)
-        self.assertEqual(ctx.exception.code, 403)
-        ctx.exception.close()
-
-        # Non-MZ payload rejected (400)
-        with self.assertRaises(HTTPError) as ctx:
-            urlopen(Request(
-                f"{self.base}/api/admin/client-update?arch=x64&version=6.9.0",
-                data=b"NOT_AN_EXE" * 200,
-                headers={"Authorization": f"Bearer {self.admin_tok}", "Content-Type": "application/octet-stream"},
-                method="POST",
-            ), timeout=5)
-        self.assertEqual(ctx.exception.code, 400)
-        ctx.exception.close()
-
-        # Admin uploads valid x64 EXE
-        with urlopen(Request(
-            f"{self.base}/api/admin/client-update?arch=x64&version=6.9.0&notes=Fix",
-            data=fake_exe,
-            headers={"Authorization": f"Bearer {self.admin_tok}", "Content-Type": "application/octet-stream"},
-            method="POST",
-        ), timeout=5) as resp:
-            self.assertEqual(resp.status, 201)
-            up_info = json.loads(resp.read().decode("utf-8"))
+        path = "/api/admin/client-update?arch=x64&version=7.3.0"
+        status, initial = _api(self.base, "GET", "/api/client/update?arch=x64", self.emp_a_tok)
+        self.assertEqual(status, 200)
+        self.assertFalse(initial["available"])
+        raw = fake_pe()
+        private, public = make_keys(self.tmp.name)
+        manifest, signature = signed_release(raw, "x64", "7.3.0", private)
+        package = package_release(raw, manifest, signature)
+        for token in (self.emp_a_tok, self.unit_tok):
+            status, _ = _api(self.base, "POST", path, token, raw_body=package)
+            self.assertEqual(status, 403)
+        status, _ = _api(self.base, "POST", path, self.admin_tok, raw_body=b"MZ" + b"0" * 2048)
+        self.assertEqual(status, 400)
+        status, _ = _api(self.base, "POST", path, self.admin_tok,
+                         raw_body=package_release(raw[:-1] + b"x", manifest, signature))
+        self.assertEqual(status, 400)
+        status, up_info = _api(self.base, "POST", path, self.admin_tok, raw_body=package)
+        self.assertEqual(status, 201)
         self.assertTrue(up_info["available"])
-        self.assertEqual(up_info["version"], "6.9.0")
-        self.assertEqual(up_info["sha256"], hashlib.sha256(fake_exe).hexdigest())
-
-        # Employee checks update & downloads binary with matching SHA-256
-        with urlopen(Request(f"{self.base}/api/client/update?arch=x64", headers={"Authorization": f"Bearer {self.emp_a_tok}"}), timeout=5) as resp:
-            emp_info = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(up_info["version"], "7.3.0")
+        self.assertEqual(up_info["sha256"], hashlib.sha256(raw).hexdigest())
+        update_security.verify_info(up_info, public, "x64")
+        status, _ = _api(self.base, "POST", path, self.admin_tok, raw_body=package)
+        self.assertEqual(status, 400)  # same version cannot replace an already published package
+        status, emp_info = _api(self.base, "GET", "/api/client/update?arch=x64", self.emp_a_tok)
+        self.assertEqual(status, 200)
         self.assertTrue(emp_info["available"])
-        self.assertEqual(emp_info["version"], "6.9.0")
-
+        release = update_security.verify_info(emp_info, public, "x64")
         with urlopen(Request(f"{self.base}/api/client/update/download?arch=x64", headers={"Authorization": f"Bearer {self.emp_a_tok}"}), timeout=5) as resp:
             dl_bytes = resp.read()
-        self.assertEqual(dl_bytes, fake_exe)
+        self.assertEqual(dl_bytes, raw)
+        update_security.verify_payload(dl_bytes, release)
+        # A local disk modification cannot be downloaded by even an older client.
+        with open(os.path.join(self.httpd.store.updates_dir, emp_info["filename"]), "r+b") as f:
+            f.seek(-1, os.SEEK_END)
+            f.write(b"x")
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(Request(f"{self.base}/api/client/update/download?arch=x64", headers={"Authorization": f"Bearer {self.emp_a_tok}"}), timeout=5)
+        self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
 
     def test_org_management_and_plan_deadlines(self):
         # 1. Word plan header ('январь 2027 года') + weekly + monthly + fallback deadlines
@@ -1633,10 +1628,15 @@ class Release72SafetyAndPerformanceTest(unittest.TestCase):
             t2.start()
             try:
                 base2 = f"http://127.0.0.1:{httpd2.server_address[1]}"
-                st_t, tasks2 = _api(base2, "GET", "/api/tasks", self.emp_a_tok)
+                st_t, _ = _api(base2, "GET", "/api/tasks", self.emp_a_tok)
+                self.assertEqual(st_t, 401)  # Restored backups must not revive old sessions.
+                st_login, auth2 = _api(base2, "POST", "/api/login", body={"login": self.emp_a["login"], "password": "Password1!"})
+                self.assertEqual(st_login, 200)
+                restored_token = auth2["token"]
+                st_t, tasks2 = _api(base2, "GET", "/api/tasks", restored_token)
                 self.assertEqual(st_t, 200)
                 self.assertTrue(any(x["id"] == t1["id"] for x in tasks2))
-                with urlopen(Request(f"{base2}/api/attachments/{att['id']}", headers={"Authorization": f"Bearer {self.emp_a_tok}"}), timeout=5) as r_dl:
+                with urlopen(Request(f"{base2}/api/attachments/{att['id']}", headers={"Authorization": f"Bearer {restored_token}"}), timeout=5) as r_dl:
                     self.assertEqual(r_dl.read(), payload)
             finally:
                 httpd2.shutdown()

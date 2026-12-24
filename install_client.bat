@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 
 echo ==============================================================
 echo   Установка клиента «Порядок»
-echo   Целевая папка: C:\Poryadok
+echo   Целевая папка: %LOCALAPPDATA%\Poryadok
 echo ==============================================================
 echo.
 
@@ -16,46 +16,88 @@ if not exist "%SRC_DIR%PoryadokClient.exe" (
     exit /b 1
 )
 
-if "%INSTALL_DIR%"=="" set "INSTALL_DIR=C:\Poryadok"
-
-rem Проверяем возможность создания/записи в целевую папку (без прав админа откатываемся в LocalAppData)
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
-echo ok > "%INSTALL_DIR%\.write_test" 2>nul
-if errorlevel 1 (
-    echo [ИНФО] Нет прав на запись в %INSTALL_DIR%, устанавливаем в %LOCALAPPDATA%\Poryadok
+if "%INSTALL_DIR%"=="" (
+    if exist "C:\Poryadok\PoryadokClient.exe" if not exist "%LOCALAPPDATA%\Poryadok\PoryadokClient.exe" (
+        echo [ОШИБКА] Обнаружена прежняя общая установка C:\Poryadok.
+        echo Перенесите её по инструкции RELEASE.md или явно задайте INSTALL_DIR для обновления.
+        if not defined SILENT_INSTALL pause
+        exit /b 1
+    )
     set "INSTALL_DIR=%LOCALAPPDATA%\Poryadok"
-    if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
-) else (
-    del /f /q "%INSTALL_DIR%\.write_test" >nul 2>nul
 )
 
-rem Если клиент уже запущен — аккуратно завершаем перед заменой exe
-tasklist /FI "IMAGENAME eq PoryadokClient.exe" 2>nul | find /I "PoryadokClient.exe" >nul
-if not errorlevel 1 (
-    echo [1/4] Остановка запущенного PoryadokClient.exe...
-    taskkill /IM PoryadokClient.exe /F >nul 2>nul
-    ping -n 2 127.0.0.1 >nul
-)
-
-echo [2/4] Копирование файлов в %INSTALL_DIR%...
-copy /y "%SRC_DIR%PoryadokClient.exe" "%INSTALL_DIR%\PoryadokClient.exe" >nul
+rem Do not silently relocate an upgrade to an empty data directory.
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
+set "WRITE_TEST=%INSTALL_DIR%\.write_test_%RANDOM%"
+echo ok > "%WRITE_TEST%" 2>nul
 if errorlevel 1 (
-    echo [ОШИБКА] Не удалось скопировать PoryadokClient.exe в %INSTALL_DIR%.
-    pause
+    echo [ОШИБКА] Нет права записи в %INSTALL_DIR%.
+    echo Выберите разрешённый каталог явно через INSTALL_DIR.
+    if not defined SILENT_INSTALL pause
     exit /b 1
 )
+del /q "%WRITE_TEST%" >nul 2>nul
+
+rem Never force-kill: the running process can be writing SQLite/cache.
+rem The operator must stop it normally before any executable is replaced.
+set "TASKS_TMP=%TEMP%\poryadok_client_tasks_%RANDOM%.txt"
+tasklist /FI "IMAGENAME eq PoryadokClient.exe" /NH /FO CSV > "%TASKS_TMP%" 2>nul
+if errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Не удалось проверить запущенные процессы.
+    if not defined SILENT_INSTALL pause
+    exit /b 1
+)
+find /I "PoryadokClient.exe" "%TASKS_TMP%" >nul
+if not errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Сначала завершите PoryadokClient.exe штатно и повторите установку.
+    if not defined SILENT_INSTALL pause
+    exit /b 1
+)
+del /q "%TASKS_TMP%" >nul 2>nul
+
+echo [2/4] Копирование файлов в %INSTALL_DIR%...
+rem Stage and verify copy before replacing; keep one previous executable.
+set "DEST_EXE=%INSTALL_DIR%\PoryadokClient.exe"
+set "STAGED_EXE=%INSTALL_DIR%\PoryadokClient.exe.new"
+set "PREV_EXE=%INSTALL_DIR%\PoryadokClient.exe.previous"
+if /I "%SRC_DIR%PoryadokClient.exe"=="%DEST_EXE%" goto :binary_ready
+copy /b /y "%SRC_DIR%PoryadokClient.exe" "%STAGED_EXE%" >nul
+if errorlevel 1 goto :binary_error
+fc /b "%SRC_DIR%PoryadokClient.exe" "%STAGED_EXE%" >nul
+if errorlevel 1 goto :binary_error
+if exist "%DEST_EXE%" (
+    copy /b /y "%DEST_EXE%" "%PREV_EXE%" >nul
+    if errorlevel 1 goto :binary_error
+    fc /b "%DEST_EXE%" "%PREV_EXE%" >nul
+    if errorlevel 1 goto :binary_error
+)
+move /y "%STAGED_EXE%" "%DEST_EXE%" >nul
+if errorlevel 1 goto :binary_error
+fc /b "%SRC_DIR%PoryadokClient.exe" "%DEST_EXE%" >nul
+if errorlevel 1 (
+    if exist "%PREV_EXE%" copy /b /y "%PREV_EXE%" "%DEST_EXE%" >nul
+    goto :binary_error
+)
+goto :binary_ready
+
+:binary_error
+if not exist "%DEST_EXE%" if exist "%PREV_EXE%" copy /b /y "%PREV_EXE%" "%DEST_EXE%" >nul
+if exist "%STAGED_EXE%" del /q "%STAGED_EXE%" >nul 2>nul
+echo [ОШИБКА] Не удалось заменить EXE. Предыдущая копия (если существовала): %PREV_EXE%
+if not defined SILENT_INSTALL pause
+exit /b 1
+
+:binary_ready
 if exist "%SRC_DIR%widget.ico" (
     copy /y "%SRC_DIR%widget.ico" "%INSTALL_DIR%\widget.ico" >nul
 )
 if exist "%SRC_DIR%uninstall_client.bat" (
     copy /y "%SRC_DIR%uninstall_client.bat" "%INSTALL_DIR%\uninstall_client.bat" >nul
 )
-rem Если рядом с установщиком есть готовый widget_config.json и в целевой папке его ещё нет — копируем
-if exist "%SRC_DIR%widget_config.json" (
-    if not exist "%INSTALL_DIR%\widget_config.json" (
-        copy /y "%SRC_DIR%widget_config.json" "%INSTALL_DIR%\widget_config.json" >nul
-    )
-)
+rem Never copy a real config/session token from the distribution.
+rem Existing destination configuration is left unchanged.
 
 echo [3/4] Создание ярлыка «Порядок» на Рабочем столе и в меню Пуск...
 set "VBS_TMP=%TEMP%\poryadok_mklnk_%RANDOM%.vbs"

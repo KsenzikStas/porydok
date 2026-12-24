@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 
 echo ==============================================================
 echo   Установка сервера «Порядок»
@@ -18,43 +18,78 @@ if not exist "%SRC_DIR%PoryadokServer.exe" (
 
 if "%INSTALL_DIR%"=="" set "INSTALL_DIR=C:\PoryadokServer"
 
-rem Проверяем права на запись (без прав админа откатываемся в LocalAppData)
+rem Do not silently relocate an upgrade to an empty data directory.
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
-echo ok > "%INSTALL_DIR%\.write_test" 2>nul
+set "WRITE_TEST=%INSTALL_DIR%\.write_test_%RANDOM%"
+echo ok > "%WRITE_TEST%" 2>nul
 if errorlevel 1 (
-    echo [ИНФО] Нет прав на запись в %INSTALL_DIR%, устанавливаем в %LOCALAPPDATA%\PoryadokServer
-    set "INSTALL_DIR=%LOCALAPPDATA%\PoryadokServer"
-    if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
-) else (
-    del /f /q "%INSTALL_DIR%\.write_test" >nul 2>nul
-)
-
-rem Если сервер уже запущен — останавливаем перед обновлением exe (БД и файлы не трогаем)
-tasklist /FI "IMAGENAME eq PoryadokServer.exe" 2>nul | find /I "PoryadokServer.exe" >nul
-if not errorlevel 1 (
-    echo [1/4] Остановка запущенного PoryadokServer.exe...
-    taskkill /IM PoryadokServer.exe /F >nul 2>nul
-    ping -n 2 127.0.0.1 >nul
-)
-
-echo [2/4] Копирование файлов сервера в %INSTALL_DIR%...
-copy /y "%SRC_DIR%PoryadokServer.exe" "%INSTALL_DIR%\PoryadokServer.exe" >nul
-if errorlevel 1 (
-    echo [ОШИБКА] Не удалось скопировать PoryadokServer.exe в %INSTALL_DIR%.
-    pause
+    echo [ОШИБКА] Нет права записи в %INSTALL_DIR%.
+    echo Выберите разрешённый каталог явно через INSTALL_DIR.
+    if not defined SILENT_INSTALL pause
     exit /b 1
 )
+del /q "%WRITE_TEST%" >nul 2>nul
+
+rem Never force-kill: the running process can be writing SQLite/cache.
+rem The operator must stop it normally before any executable is replaced.
+set "TASKS_TMP=%TEMP%\poryadok_server_tasks_%RANDOM%.txt"
+tasklist /FI "IMAGENAME eq PoryadokServer.exe" /NH /FO CSV > "%TASKS_TMP%" 2>nul
+if errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Не удалось проверить запущенные процессы.
+    if not defined SILENT_INSTALL pause
+    exit /b 1
+)
+find /I "PoryadokServer.exe" "%TASKS_TMP%" >nul
+if not errorlevel 1 (
+    del /q "%TASKS_TMP%" >nul 2>nul
+    echo [ОШИБКА] Сначала завершите PoryadokServer.exe штатно и повторите установку.
+    if not defined SILENT_INSTALL pause
+    exit /b 1
+)
+del /q "%TASKS_TMP%" >nul 2>nul
+
+echo [2/4] Копирование файлов в %INSTALL_DIR%...
+rem Stage and verify copy before replacing; keep one previous executable.
+set "DEST_EXE=%INSTALL_DIR%\PoryadokServer.exe"
+set "STAGED_EXE=%INSTALL_DIR%\PoryadokServer.exe.new"
+set "PREV_EXE=%INSTALL_DIR%\PoryadokServer.exe.previous"
+if /I "%SRC_DIR%PoryadokServer.exe"=="%DEST_EXE%" goto :binary_ready
+copy /b /y "%SRC_DIR%PoryadokServer.exe" "%STAGED_EXE%" >nul
+if errorlevel 1 goto :binary_error
+fc /b "%SRC_DIR%PoryadokServer.exe" "%STAGED_EXE%" >nul
+if errorlevel 1 goto :binary_error
+if exist "%DEST_EXE%" (
+    copy /b /y "%DEST_EXE%" "%PREV_EXE%" >nul
+    if errorlevel 1 goto :binary_error
+    fc /b "%DEST_EXE%" "%PREV_EXE%" >nul
+    if errorlevel 1 goto :binary_error
+)
+move /y "%STAGED_EXE%" "%DEST_EXE%" >nul
+if errorlevel 1 goto :binary_error
+fc /b "%SRC_DIR%PoryadokServer.exe" "%DEST_EXE%" >nul
+if errorlevel 1 (
+    if exist "%PREV_EXE%" copy /b /y "%PREV_EXE%" "%DEST_EXE%" >nul
+    goto :binary_error
+)
+goto :binary_ready
+
+:binary_error
+if not exist "%DEST_EXE%" if exist "%PREV_EXE%" copy /b /y "%PREV_EXE%" "%DEST_EXE%" >nul
+if exist "%STAGED_EXE%" del /q "%STAGED_EXE%" >nul 2>nul
+echo [ОШИБКА] Не удалось заменить EXE. Предыдущая копия (если существовала): %PREV_EXE%
+if not defined SILENT_INSTALL pause
+exit /b 1
+
+:binary_ready
 if exist "%SRC_DIR%widget.ico" (
     copy /y "%SRC_DIR%widget.ico" "%INSTALL_DIR%\widget.ico" >nul
 )
 if exist "%SRC_DIR%uninstall_server.bat" (
     copy /y "%SRC_DIR%uninstall_server.bat" "%INSTALL_DIR%\uninstall_server.bat" >nul
 )
-if exist "%SRC_DIR%server_config.json" (
-    if not exist "%INSTALL_DIR%\server_config.json" (
-        copy /y "%SRC_DIR%server_config.json" "%INSTALL_DIR%\server_config.json" >nul
-    )
-)
+rem Never import a live server configuration from the distribution.
+rem Existing destination configuration is left unchanged.
 
 echo [3/4] Создание ярлыка «Порядок (Сервер)» на Рабочем столе и в меню Пуск...
 set "VBS_TMP=%TEMP%\poryadok_srv_mklnk_%RANDOM%.vbs"
@@ -95,7 +130,7 @@ if not "%LNK_RC%"=="0" (
 echo.
 echo [4/4] Готово!
 echo   Установлено в: %INSTALL_DIR%\PoryadokServer.exe
-echo   Веб-панель:    http://127.0.0.1:8000 ^(или http://^<IP_сервера^>:8000^)
+echo   Веб-панель:    http://127.0.0.1:8000 ^(или HTTPS согласно настройкам TLS^)
 echo   БД и файлы:    %INSTALL_DIR%\server_tasks.db  и  server_uploads\
 if "%ADD_STARTUP%"=="1" echo   Автозапуск:    включён
 echo ==============================================================

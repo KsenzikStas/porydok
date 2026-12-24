@@ -84,8 +84,10 @@ APP_JS = r"""(() => {
   // =========================================================================
   // Application State
   // =========================================================================
+  // Remove legacy script-readable session tokens after upgrading.
+  localStorage.removeItem('tw_token');
+  sessionStorage.removeItem('tw_token');
   const state = {
-    token: localStorage.getItem('tw_token') || sessionStorage.getItem('tw_token') || '',
     theme: localStorage.getItem('tw_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
     user: null,
     tasks: [],
@@ -110,6 +112,7 @@ APP_JS = r"""(() => {
     selectedTaskId: null,
     drawerJustOpened: false,
     drawerTab: 'comments', // comments | files | history
+    commentSending: false,
     commentCooldownUntil: 0,
     commentCooldownTimer: null,
     taskHistory: [],
@@ -258,7 +261,10 @@ APP_JS = r"""(() => {
     const btn = document.getElementById('commentSubmitBtn');
     if (!btn) return;
     const rem = state.commentCooldownUntil - Date.now();
-    if (rem > 50) {
+    if (state.commentSending) {
+      btn.disabled = true;
+      btn.textContent = 'Отправка...';
+    } else if (rem > 50) {
       const sec = Math.max(1, Math.ceil(rem / 1000));
       btn.disabled = true;
       btn.innerHTML = `${I.send}<span>Ждите (${sec}с)</span>`;
@@ -300,9 +306,10 @@ APP_JS = r"""(() => {
     if (tabF) tabF.textContent = `Файлы (${atts.length})`;
     const listEl = document.getElementById('drawerCommentsList');
     if (state.drawerTab === 'comments' && listEl) {
-      listEl.innerHTML = renderCommentsHtml(qs);
       const bodyEl = listEl.closest('.drawer-body');
-      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+      const nearBottom = bodyEl && bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 48;
+      listEl.innerHTML = renderCommentsHtml(qs);
+      if (nearBottom) bodyEl.scrollTop = bodyEl.scrollHeight;
       return true;
     }
     return false;
@@ -317,9 +324,8 @@ APP_JS = r"""(() => {
   }
 
   async function downloadBlob(url, fallbackName) {
-    const headers = {};
-    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
-    const res = await fetch(url, { headers });
+    const headers = webRequestHeaders();
+    const res = await fetch(url, { headers, credentials: 'same-origin', redirect: 'error' });
     if (!res.ok) {
       let msg = `Ошибка скачивания (${res.status})`;
       try { const d = await res.json(); if (d && d.detail) msg = d.detail; } catch (_) {}
@@ -376,14 +382,19 @@ APP_JS = r"""(() => {
   // =========================================================================
   // HTTP & SSE API Layer
   // =========================================================================
+  function webRequestHeaders(extra = {}) {
+    const headers = Object.assign({}, extra, { 'X-Poryadok-Web': '1' });
+    if (state.user) headers['X-Poryadok-User'] = String(state.user.id);
+    return headers;
+  }
+
   async function api(path, opts = {}) {
-    const headers = Object.assign({}, opts.headers || {});
-    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    const headers = webRequestHeaders(opts.headers || {});
     if (opts.json !== undefined) {
       headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(opts.json);
     }
-    const res = await fetch(path, { method: opts.method || 'GET', headers, body: opts.body });
+    const res = await fetch(path, { method: opts.method || 'GET', headers, body: opts.body, credentials: 'same-origin', redirect: 'error' });
     let data = null;
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('application/json')) {
@@ -403,7 +414,6 @@ APP_JS = r"""(() => {
 
   function clearSession() {
     closeSSE();
-    state.token = '';
     state.user = null;
     state.tasks = [];
     state.archivedTasks = [];
@@ -427,8 +437,8 @@ APP_JS = r"""(() => {
 
   function connectSSE() {
     closeSSE();
-    if (!state.token || typeof EventSource === 'undefined') return;
-    const url = `/api/events?only_mine=false&token=${encodeURIComponent(state.token)}`;
+    if (!state.user || typeof EventSource === 'undefined') return;
+    const url = '/api/events?only_mine=false';
     const es = new EventSource(url);
     state.sseSource = es;
 
@@ -438,53 +448,78 @@ APP_JS = r"""(() => {
     };
     es.onmessage = (ev) => {
       try {
-        const payload = JSON.parse(ev.data);
-        if (payload && Array.isArray(payload.tasks)) {
-          state.tasks = payload.tasks;
-          state.loading = false;
-          state.error = '';
-          if (payload.event && payload.event.kind) {
-            handleSseEvent(payload.event);
-          }
-          if (state.modal) return;
-
-          const drawerOpen = Boolean(state.selectedTaskId && document.getElementById('drawerBackdrop'));
-          if (drawerOpen) {
-            const openTask = findTaskById(state.selectedTaskId);
-            if (payload.event && payload.event.kind === 'question_added' && payload.event.task_id === state.selectedTaskId && openTask) {
-              if (state.drawerTab === 'comments') markTaskRead(openTask.id);
-              patchOpenDrawerInPlace(openTask);
-              return;
-            }
-            const commentEl = document.getElementById('commentInput');
-            const refEl = document.getElementById('drawerCompletionRef');
-            const savedComment = commentEl ? commentEl.value : '';
-            const savedRef = refEl ? refEl.value : '';
-            const savedActiveId = document.activeElement && document.activeElement.id;
-            state.drawerJustOpened = false;
-            render();
-            if (savedComment) {
-              const c2 = document.getElementById('commentInput');
-              if (c2) c2.value = savedComment;
-            }
-            if (savedRef && savedActiveId === 'drawerCompletionRef') {
-              const r2 = document.getElementById('drawerCompletionRef');
-              if (r2) r2.value = savedRef;
-            }
-            if (savedActiveId && (savedActiveId === 'commentInput' || savedActiveId === 'drawerCompletionRef')) {
-              const f2 = document.getElementById(savedActiveId);
-              if (f2) f2.focus();
-            }
-            return;
-          }
-          render();
-        }
+        applySsePayload(JSON.parse(ev.data));
       } catch (_) {}
     };
     es.onerror = () => {
       state.sseConnected = false;
       updateLiveBadge();
+      // A revoked/expired cookie can make EventSource stop reconnecting.
+      if (state.user) api('/api/me').catch(() => {});
     };
+  }
+
+  function applySsePayload(payload) {
+    if (!payload || !Array.isArray(payload.tasks)) return;
+    if (payload.user && state.user && payload.user.id !== state.user.id) { location.reload(); return; }
+    // Broadcasts can carry an unchanged view for this user. Do not disturb live controls.
+    const needsRender = state.loading || Boolean(state.error) ||
+      JSON.stringify(state.tasks) !== JSON.stringify(payload.tasks);
+    state.tasks = payload.tasks;
+    state.loading = false;
+    state.error = '';
+    if (payload.event && payload.event.kind) handleSseEvent(payload.event);
+    if (state.modal || !needsRender) return;
+    const openTask = state.selectedTaskId && findTaskById(state.selectedTaskId);
+    if (openTask && state.drawerTab === 'comments' && payload.event &&
+        payload.event.kind === 'question_added' && payload.event.task_id === openTask.id) {
+      markTaskRead(openTask.id);
+    }
+    renderLiveUpdate();
+  }
+
+  function renderLiveUpdate() {
+    const root = document.getElementById('app');
+    const active = document.activeElement;
+    const hasFocus = active && root && root.contains(active);
+    // Match controls by stable identity, not their position in reordered task lists.
+    const keys = hasFocus ? Array.from(active.attributes).filter((a) =>
+      a.name.startsWith('data-') || a.name === 'aria-label') : [];
+    const selection = hasFocus && typeof active.selectionStart === 'number'
+      ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    const drafts = ['commentInput', 'drawerCompletionRef'].map((id) => document.getElementById(id))
+      .filter((el) => el && el.value !== el.defaultValue)
+      .map((el) => [el.id, el.value]);
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    const drawerBody = document.querySelector('.drawer-body');
+    const drawerScroll = drawerBody ? drawerBody.scrollTop : 0;
+    const table = document.querySelector('.table-wrap');
+    const tableScroll = table ? table.scrollLeft : 0;
+
+    state.drawerJustOpened = false;
+    render();
+    for (const [id, value] of drafts) {
+      const el = document.getElementById(id);
+      if (el) el.value = value; // Preserve even a deliberately cleared completion reference.
+    }
+    if (hasFocus) {
+      let el = active.id ? document.getElementById(active.id) : null;
+      if (!el && keys.length) {
+        const matches = Array.from(root.querySelectorAll(active.tagName)).filter((candidate) =>
+          keys.every((a) => candidate.getAttribute(a.name) === a.value));
+        if (matches.length === 1) el = matches[0];
+      }
+      if (el && !el.disabled) {
+        el.focus({ preventScroll: true });
+        if (selection && typeof el.selectionStart === 'number') el.setSelectionRange(...selection);
+      }
+    }
+    const newDrawerBody = document.querySelector('.drawer-body');
+    if (newDrawerBody && drawerBody) newDrawerBody.scrollTop = drawerScroll;
+    const newTable = document.querySelector('.table-wrap');
+    if (newTable && table) newTable.scrollLeft = tableScroll;
+    window.scrollTo(scrollX, scrollY);
   }
 
   function handleSseEvent(ev) {
@@ -545,10 +580,6 @@ APP_JS = r"""(() => {
 
   async function initSession() {
     applyTheme(state.theme);
-    if (!state.token) {
-      render();
-      return;
-    }
     try {
       state.user = await api('/api/me');
       await refreshData();
@@ -665,10 +696,8 @@ APP_JS = r"""(() => {
     btn.textContent = 'Вход...';
     try {
       const data = await api('/api/login', { method: 'POST', json: { login, password, remember } });
-      state.token = data.token;
-      if (remember) localStorage.setItem('tw_token', state.token);
-      else sessionStorage.setItem('tw_token', state.token);
       state.user = data.user;
+      localStorage.setItem('tw_session_change', String(Date.now()));
       await refreshData();
       connectSSE();
       toast(`Добро пожаловать, ${state.user.full_name}`, 'success');
@@ -683,8 +712,11 @@ APP_JS = r"""(() => {
   }
 
   async function handleLogout() {
-    try { await api('/api/logout', { method: 'POST' }); } catch (_) {}
+    try { await api('/api/logout', { method: 'POST' }); } catch (err) {
+      if (state.user) { toast(err.message || 'Не удалось выйти: нет связи с сервером', 'error'); return; }
+    }
     clearSession();
+    localStorage.setItem('tw_session_change', String(Date.now()));
     toast('Вы вышли из системы', 'info');
   }
 
@@ -799,10 +831,10 @@ APP_JS = r"""(() => {
     const form = e.target;
     const arch = form.arch.value;
     const version = form.version.value.trim();
-    const notes = form.notes.value.trim();
+    const notes = ''; // Release notes are signed in the package.
     const file = form.exe_file.files && form.exe_file.files[0];
     if (!version || !file) {
-      toast('Укажите версию и выберите PoryadokClient.exe', 'error');
+      toast('Укажите версию и выберите подписанный ZIP обновления', 'error');
       return;
     }
     state.updateBusy = true;
@@ -811,10 +843,9 @@ APP_JS = r"""(() => {
       const qs = new URLSearchParams({ arch, version, notes });
       const res = await fetch(`/api/admin/client-update?${qs.toString()}`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${state.token}`,
-          'Content-Type': 'application/octet-stream',
-        },
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: webRequestHeaders({ 'Content-Type': 'application/octet-stream' }),
         body: file,
       });
       const data = await res.json().catch(() => ({}));
@@ -858,15 +889,15 @@ APP_JS = r"""(() => {
 
   async function submitComment(ev, taskId) {
     ev.preventDefault();
-    if (Date.now() < state.commentCooldownUntil) {
+    if (state.commentSending || Date.now() < state.commentCooldownUntil) {
       syncCommentCooldownBtn();
       return;
     }
     const input = ev.target.commentText;
     const text = input.value.trim();
     if (!text) return;
-    const btn = ev.target.querySelector('button[type="submit"]');
-    if (btn) btn.disabled = true;
+    state.commentSending = true;
+    syncCommentCooldownBtn();
     try {
       const msg = await api(`/api/tasks/${encodeURIComponent(taskId)}/questions`, { method: 'POST', json: { text } });
       const task = state.tasks.find((t) => t.id === taskId);
@@ -876,7 +907,9 @@ APP_JS = r"""(() => {
           task.questions = qs.concat([msg]);
         }
       }
-      input.value = '';
+      const currentInput = state.selectedTaskId === taskId ? document.getElementById('commentInput') : null;
+      if (input.value.trim() === text) input.value = '';
+      if (currentInput && currentInput.value.trim() === text) currentInput.value = '';
       toast('Сообщение отправлено', 'success');
       if (!patchOpenDrawerInPlace(task)) {
         state.drawerJustOpened = false;
@@ -885,7 +918,9 @@ APP_JS = r"""(() => {
       startCommentCooldown(3);
     } catch (err) {
       toast(err.message, 'error');
-      if (btn && Date.now() >= state.commentCooldownUntil) btn.disabled = false;
+    } finally {
+      state.commentSending = false;
+      syncCommentCooldownBtn();
     }
   }
 
@@ -1042,9 +1077,8 @@ APP_JS = r"""(() => {
   }
 
   async function postBinaryJson(url, arrayBuf) {
-    const headers = { 'Content-Type': 'application/octet-stream' };
-    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
-    const resp = await fetch(url, { method: 'POST', headers, body: arrayBuf });
+    const headers = webRequestHeaders({ 'Content-Type': 'application/octet-stream' });
+    const resp = await fetch(url, { method: 'POST', headers, body: arrayBuf, credentials: 'same-origin', redirect: 'error' });
     let data = {};
     try { data = await resp.json(); } catch (_) {}
     if (!resp.ok) {
@@ -1988,8 +2022,8 @@ APP_JS = r"""(() => {
                     <td>${esc(u.department_name || '—')}</td>
                     <td><span class="badge ${u.is_active ? 'badge-success' : 'badge-danger'}">${u.is_active ? 'Активен' : 'Отключён'}</span></td>
                     <td style="text-align:right;white-space:nowrap;">
-                      <button type="button" class="btn btn-ghost btn-sm" data-edit-user="${u.id}">${I.edit}<span>Изменить</span></button>
-                      ${isAdminOrUnit() && state.user && u.id !== state.user.id ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--danger)" data-action="confirm-delete-user" data-user-id="${u.id}">${I.trash}<span>Удалить</span></button>` : ''}
+                      ${state.user.role === 'admin' || !['unit_head', 'admin'].includes(u.role) ? `<button type="button" class="btn btn-ghost btn-sm" data-edit-user="${u.id}">${I.edit}<span>Изменить</span></button>` : ''}
+                      ${isAdminOrUnit() && state.user && u.id !== state.user.id && (state.user.role === 'admin' || !['unit_head', 'admin'].includes(u.role)) ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--danger)" data-action="confirm-delete-user" data-user-id="${u.id}">${I.trash}<span>Удалить</span></button>` : ''}
                     </td>
                   </tr>
                 `).join('')}
@@ -1998,7 +2032,7 @@ APP_JS = r"""(() => {
           </div>
         </section>
 
-        ${isAdminOrUnit() ? (() => {
+        ${state.user && state.user.role === 'admin' ? (() => {
           const upd = state.clientUpdate || {};
           const builds = upd.builds || {};
           const b64 = builds.x64;
@@ -2008,7 +2042,7 @@ APP_JS = r"""(() => {
               <div class="card-header">
                 <div>
                   <h2 class="card-title">Обновление клиентов по сети</h2>
-                  <p class="card-subtitle">Загрузите новый PoryadokClient.exe (x64 и/или x86) — подключённые АРМ получат уведомление и обновятся с проверкой SHA-256</p>
+                  <p class="card-subtitle">Загрузите подписанный ZIP для x64 или x86. Клиенты проверят подпись доверенного издателя и SHA-256 до установки.</p>
                 </div>
                 ${upd.version ? `<span class="badge badge-accent tabular">v${esc(upd.version)}</span>` : '<span class="badge badge-neutral">Не загружено</span>'}
               </div>
@@ -2031,14 +2065,10 @@ APP_JS = r"""(() => {
                       <input id="updVersion" name="version" type="text" class="input" required placeholder="Например: 7.2.0" value="${esc(upd.version || '7.2.0')}">
                     </div>
                   </div>
-                  <div class="field">
-                    <label class="field-label" for="updNotes">Описание изменений (необязательно)</label>
-                    <input id="updNotes" name="notes" type="text" class="input" placeholder="Что нового в этой версии..." value="${esc(upd.notes || '')}">
-                  </div>
                   <div class="field-row" style="align-items:flex-end;">
                     <div class="field" style="flex:1;">
-                      <label class="field-label" for="updFile">Файл PoryadokClient.exe *</label>
-                      <input id="updFile" name="exe_file" type="file" accept=".exe" class="input" required>
+                      <label class="field-label" for="updFile">Подписанный ZIP обновления *</label>
+                      <input id="updFile" name="exe_file" type="file" accept=".zip,application/zip" class="input" required>
                     </div>
                     <button type="submit" class="btn btn-primary" ${state.updateBusy ? 'disabled' : ''}>
                       ${I.upload}<span>${state.updateBusy ? 'Загрузка...' : 'Выложить обновление'}</span>
@@ -2481,7 +2511,7 @@ APP_JS = r"""(() => {
                   <div class="field">
                     <label class="field-label" for="uRoleInput">Роль</label>
                     <select id="uRoleInput" name="role" class="select">
-                      ${['employee', 'dept_head', 'unit_head', 'admin'].map((r) => `<option value="${r}" ${(u.role || 'employee') === r ? 'selected' : ''}>${ROLE_LABELS[r]}</option>`).join('')}
+                      ${(state.user.role === 'admin' ? ['employee', 'dept_head', 'unit_head', 'admin'] : ['employee', 'dept_head']).map((r) => `<option value="${r}" ${(u.role || 'employee') === r ? 'selected' : ''}>${ROLE_LABELS[r]}</option>`).join('')}
                     </select>
                   </div>
                   <div class="field">
@@ -3247,6 +3277,11 @@ APP_JS = r"""(() => {
     }
   });
 
+  // Cookies are shared by tabs. Reload when another tab intentionally switches
+  // accounts or logs out; guarded authenticated requests also prevent stale writes.
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === 'tw_session_change') location.reload();
+  });
   initSession();
 })();
 """
