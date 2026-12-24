@@ -220,8 +220,8 @@ begin
   if not SaveStringsToUTF8File(Path, Lines, False) then RaiseException('Не удалось записать настройки.');
 end;
 
-; Only named runtime files belong to this installation. Never recurse into
-; user-selected directories, follow junctions or remove arbitrary backups.
+// Only named runtime files belong to this installation. Never recurse into
+// user-selected directories, follow junctions or remove arbitrary backups.
 
 function FileAttrs(Name: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
