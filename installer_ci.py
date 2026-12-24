@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 
@@ -50,7 +51,7 @@ def verify():
         smoke = root / "installed"
         smoke.mkdir()
         for role, config, key in (("Server","server_config.json","host"), ("Client","widget_config.json","server_url")):
-            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0.exe").resolve()
+            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r2.exe").resolve()
             target = root / ("Проверка " + role)
             exe = target / ("Poryadok" + role + ".exe")
             args = ["/DIR=" + str(target), "/TASKS=desktopicon,!autostart"]
@@ -71,6 +72,37 @@ def verify():
             run_setup(target / "unins000.exe")
             assert not exe.exists()
             assert before == (digest(cfg), digest(fixture))
+            for keep_extra in (False, True):
+                run_setup(setup, *args)
+                fixture.write_bytes(b"synthetic-data-marker")
+                names = (["server_tasks.db-wal","server_tasks.db-shm","server_tasks.db-journal",
+                          "server_tasks.json","initial_admin_password.txt","server_uploads/Отчёт_f01abc.pdf",
+                          "client_updates/manifest.json","client_updates/PoryadokClient_x64_" + "a"*64 + ".exe",
+                          "server_backups/pre_plan_replace_1234abcd.zip"]
+                         if role == "Server" else ["tasks_cache.json.tmp","widget_config.json.tmp","client_error.log"])
+                names.extend(exe.name + suffix for suffix in (".previous",".old",".new"))
+                for name in names:
+                    path = target / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"test")
+                extras = ["my-report.txt", "private.pem"]
+                if role == "Server":
+                    extras.extend(["server_uploads/notes.txt", "server_backups/manual.zip"])
+                if keep_extra:
+                    for name in extras:
+                        (target / name).write_bytes(b"keep")
+                run_setup(target / "unins000.exe", "/PURGE=" + role + "-DELETE-DATA")
+                for _ in range(50):
+                    if keep_extra or not target.exists():
+                        break
+                    time.sleep(.1)
+                assert not exe.exists() and not cfg.exists() and not fixture.exists()
+                assert not any((target / name).exists() for name in names)
+                if keep_extra:
+                    assert all((target / name).read_bytes() == b"keep" for name in extras)
+                else:
+                    assert not target.exists(), list(target.rglob("*"))
+            print(role, "full cleanup and unrelated files OK")
             print(role, "install / reinstall / uninstall / preservation OK", digest(setup))
         shutil.copy2("widget.ico", smoke)
         subprocess.run([sys.executable, "-B", "smoke_release.py", str(smoke), "x64"], check=True, timeout=190)

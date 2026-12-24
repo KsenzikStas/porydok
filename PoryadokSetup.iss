@@ -20,13 +20,13 @@ AppId={{9B7E4A10-5F3C-4C8B-9C1E-7A82E5D14071}
 #endif
 AppName={#Title}
 AppVersion={#Ver}
-VersionInfoVersion={#Ver}.0
+VersionInfoVersion={#Ver}.1
 DefaultDirName={code:InstallFolder}
 DisableDirPage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=dist\setup
-OutputBaseFilename=Poryadok{#Role}Setup-{#Ver}
+OutputBaseFilename=Poryadok{#Role}Setup-{#Ver}-r2
 SetupIconFile=widget.ico
 UninstallDisplayIcon={app}\{#Bin}
 WizardStyle=modern
@@ -67,6 +67,7 @@ Filename: "{app}\{#Bin}"; WorkingDir: "{app}"; Description: "Запустить 
 
 [Code]
 var
+  PurgeData, CleanupFailed: Boolean;
   Connection: TInputQueryWizardPage;
 #ifdef Server
   Certificates: TInputFileWizardPage;
@@ -217,4 +218,176 @@ begin
   SetArrayLength(Lines, 1);
   Lines[0] := Data;
   if not SaveStringsToUTF8File(Path, Lines, False) then RaiseException('Не удалось записать настройки.');
+end;
+
+; Only named runtime files belong to this installation. Never recurse into
+; user-selected directories, follow junctions or remove arbitrary backups.
+
+function FileAttrs(Name: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function OpenExclusive(Name: String; Access, Share, Security, Disposition, Flags, Template: LongWord): Integer;
+  external 'CreateFileW@kernel32.dll stdcall';
+function ReleaseHandle(Handle: Integer): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsLink(Name: String): Boolean;
+var Attr: LongWord;
+begin
+  Attr := FileAttrs(Name);
+  Result := (Attr <> $FFFFFFFF) and ((Attr and $400) <> 0);
+end;
+
+function Available(Name: String): Boolean;
+var H: Integer;
+begin
+  Result := not FileExists(Name);
+  if Result then Exit;
+  H := OpenExclusive(Name, $40000000, 0, 0, 3, 0, 0);
+  Result := H <> -1;
+  if Result then ReleaseHandle(H);
+end;
+
+function InitializeUninstall: Boolean;
+var Base: String;
+begin
+  Base := ExpandConstant('{app}');
+  Result := not IsLink(Base) and Available(Base + '\{#Bin}');
+#ifdef Server
+  Result := Result and Available(Base + '\server_tasks.db');
+#endif
+  if not Result then
+    SuppressibleMsgBox('Невозможно безопасно удалить «{#Title}».' + #13#10 +
+#ifdef Server
+      'Остановите сервер через Ctrl+C и закройте программы, работающие с базой.' +
+#else
+      'Завершите клиент через меню значка в области уведомлений Windows.' +
+#endif
+      #13#10 + 'Проверьте права на папку и убедитесь, что она не является ссылкой. Затем повторите удаление.',
+      mbError, MB_OK, IDOK);
+end;
+
+function ConfirmPurge: Boolean;
+var I: Integer;
+begin
+  Result := False;
+  if UninstallSilent then begin
+    for I := 1 to ParamCount do
+      if ParamStr(I) = '/PURGE={#Role}-DELETE-DATA' then Result := True;
+    Exit;
+  end;
+  Result := MsgBox('Удалить также данные приложения из папки' + #13#10 +
+    ExpandConstant('{app}') + '?' + #13#10#13#10 +
+#ifdef Server
+    'Да — удалить базу всех пользователей, поручения, вложения, настройки, пакеты обновлений и автоматические копии. Это необратимо.' +
+#else
+    'Да — удалить настройки, локальный кэш и журнал клиента. Данные на сервере останутся.' +
+#endif
+    #13#10 + 'Нет — сохранить данные для повторной установки.',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+#ifdef Server
+  if Result then
+    Result := MsgBox('Окончательно удалить данные сервера и его автоматические резервные копии?' +
+      #13#10 + 'Убедитесь, что сохранили нужную резервную копию отдельно.' +
+      #13#10 + 'Выберите «Нет», чтобы оставить данные.', mbError, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+#endif
+end;
+
+procedure EraseKnown(Name: String);
+begin
+  if FileExists(Name) then begin
+    if IsLink(Name) or not DeleteFile(Name) then begin
+      CleanupFailed := True;
+      Log('Could not remove application file: ' + Name);
+    end;
+  end;
+end;
+
+#ifdef Server
+function HexSuffix(S: String; Count: Integer): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  if Length(S) < Count + 2 then Exit;
+  if S[Length(S) - Count] <> '_' then Exit;
+  for I := Length(S) - Count + 1 to Length(S) do
+    if Pos(Copy(S, I, 1), '0123456789abcdef') = 0 then Exit;
+  Result := True;
+end;
+
+function OwnedFile(Kind, Name: String): Boolean;
+var Stem, Ext: String;
+begin
+  Name := Lowercase(Name);
+  if (Kind = 'client_updates') and (ExtractFileExt(Name) = '.tmp') then
+    Name := ChangeFileExt(Name, '');
+  Stem := ChangeFileExt(Name, '');
+  Ext := ExtractFileExt(Name);
+  Result := False;
+  if Kind = 'server_uploads' then
+    Result := HexSuffix(Stem, 6)
+  else if Kind = 'server_backups' then
+    Result := (Ext = '.zip') and (Copy(Stem, 1, 17) = 'pre_plan_replace_') and
+              (Length(Stem) = 25) and HexSuffix(Stem, 8)
+  else if Kind = 'client_updates' then
+    Result := (Name = 'manifest.json') or ((Ext = '.exe') and HexSuffix(Stem, 64) and
+      ((Copy(Stem, 1, Length(Stem)-64) = 'poryadokclient_x64_') or
+       (Copy(Stem, 1, Length(Stem)-64) = 'poryadokclient_x86_')));
+end;
+
+procedure CleanStore(Base, Kind: String);
+var Folder: String; Entry: TFindRec;
+begin
+  Folder := Base + Kind;
+  if not DirExists(Folder) then Exit;
+  if IsLink(Folder) then begin CleanupFailed := True; Exit; end;
+  if FindFirst(Folder + '\*', Entry) then begin
+    try
+      repeat
+        if ((Entry.Attributes and $10) = 0) and OwnedFile(Kind, Entry.Name) then
+          EraseKnown(Folder + '\' + Entry.Name);
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
+  if not RemoveDir(Folder) then CleanupFailed := True;
+end;
+#endif
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var Base: String;
+begin
+  Base := ExpandConstant('{app}\');
+  if Step = usUninstall then begin
+    PurgeData := ConfirmPurge;
+    EraseKnown(Base + '{#Bin}.old');
+    EraseKnown(Base + '{#Bin}.previous');
+    EraseKnown(Base + '{#Bin}.new');
+    if PurgeData then begin
+      EraseKnown(Base + '{#Config}');
+      EraseKnown(Base + '{#Config}.tmp');
+#ifdef Server
+      EraseKnown(Base + 'server_tasks.db');
+      EraseKnown(Base + 'server_tasks.db-shm');
+      EraseKnown(Base + 'server_tasks.db-wal');
+      EraseKnown(Base + 'server_tasks.db-journal');
+      EraseKnown(Base + 'server_tasks.json');
+      EraseKnown(Base + 'initial_admin_password.txt');
+      CleanStore(Base, 'server_uploads');
+      CleanStore(Base, 'client_updates');
+      CleanStore(Base, 'server_backups');
+#else
+      EraseKnown(Base + 'tasks_cache.json');
+      EraseKnown(Base + 'tasks_cache.json.tmp');
+      EraseKnown(Base + 'client_error.log');
+#endif
+    end;
+  end;
+  if Step = usPostUninstall then begin
+    if PurgeData and DirExists(ExpandConstant('{app}')) then
+      RemoveDir(ExpandConstant('{app}'));
+    if CleanupFailed or (PurgeData and DirExists(ExpandConstant('{app}'))) then
+      SuppressibleMsgBox('В папке остались файлы или ссылки. Проверьте их вручную:' +
+        #13#10 + Base, mbInformation, MB_OK, IDOK);
+  end;
 end;

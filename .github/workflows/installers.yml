@@ -34,14 +34,14 @@ jobs:
       - name: Upload Client Setup EXE
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: dist/setup/PoryadokClientSetup-7.4.0.exe
+          path: dist/setup/PoryadokClientSetup-7.4.0-r2.exe
           archive: false
           retention-days: 30
           if-no-files-found: error
       - name: Upload Server Setup EXE
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: dist/setup/PoryadokServerSetup-7.4.0.exe
+          path: dist/setup/PoryadokServerSetup-7.4.0-r2.exe
           archive: false
           retention-days: 30
           if-no-files-found: error
