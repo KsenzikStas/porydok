@@ -451,7 +451,10 @@ APP_JS = r"""(() => {
     state.taskPage = 0;
     state.sidebarOpen = false;
     state.taskHistory = [];
-    state.importFile = state.importPreview = state.importResult = null;
+    state.importFile = state.importPreview = state.importResult = state.clientUpdate = null;
+    state.importErrorDetails = null;
+    state.error = '';
+    state.loading = false;
     resetMetrics();
     state.user = null;
     state.tasks = [];
@@ -474,7 +477,7 @@ APP_JS = r"""(() => {
     state.sseConnected = false;
   }
 
-  function connectSSE() {
+  function connectSSE(onFirst) {
     closeSSE();
     if (!state.user || typeof EventSource === 'undefined') return;
     const url = '/api/events?only_mine=false&delta=1';
@@ -482,16 +485,26 @@ APP_JS = r"""(() => {
     const es = new EventSource(url);
     state.sseSource = es;
 
-    es.onopen = () => {
-      state.sseConnected = true;
-      updateLiveBadge();
-    };
+    // A connected socket can still be waiting for its initial snapshot.
+    es.onopen = () => { if (es !== state.sseSource) es.close(); };
     es.onmessage = (ev) => {
       try {
         if (state.sseSource !== es) return;
         const payload = JSON.parse(ev.data);
+        if (payload.user && state.user && payload.user.id !== state.user.id) {
+          es.close();
+          location.reload();
+          return;
+        }
         const previous = snapshot;
         snapshot = reconstructSseTasks(snapshot, payload);
+        state.sseConnected = true;
+        updateLiveBadge();
+        if (onFirst) {
+          const accept = onFirst;
+          onFirst = null;
+          if (accept(snapshot)) return;
+        }
         // UI writes use copy-on-write. An unchanged delta need not scan the view.
         const unchanged = payload.type === 'delta' && !payload.changed.length &&
           !payload.removed.length && !payload.order && state.tasks === previous;
@@ -504,6 +517,7 @@ APP_JS = r"""(() => {
       }
     };
     es.onerror = () => {
+      if (state.sseSource !== es) return;
       snapshot = null;
       state.sseConnected = false;
       updateLiveBadge();
@@ -520,6 +534,8 @@ APP_JS = r"""(() => {
     if (!Array.isArray(previous) || !Array.isArray(payload.changed) || !Array.isArray(payload.removed)) {
       throw new Error('Missing SSE delta base');
     }
+    if (!payload.changed.length && !payload.removed.length && !payload.order &&
+        (payload.total_visible === undefined || payload.total_visible === previous.length)) return previous;
     const tasks = new Map(previous.map(t => [t.id, t]));
     for (const id of payload.removed) {
       if (!tasks.delete(id)) throw new Error('Unknown SSE deletion');
@@ -546,6 +562,24 @@ APP_JS = r"""(() => {
     state.error = '';
     if (payload.event && payload.event.kind) handleSseEvent(payload.event);
     if (state.modal || !needsRender) return;
+    if (state.page === 'server' && !state.selectedTaskId) {
+      // The metrics timer owns this panel. Refresh navigation without resetting it.
+      const nav = document.querySelector('.sidebar-nav [data-nav="tasks"]');
+      if (nav) {
+        const stats = computeStats(state.tasks);
+        const count = stats.unreadMsgs || (stats.total - stats.done);
+        const old = nav.querySelector('.nav-count');
+        if (old) old.remove();
+        if (count) {
+          const badge = document.createElement('span');
+          badge.className = 'nav-count tabular' + (stats.unreadMsgs ? ' unread' : '');
+          badge.textContent = String(count);
+          if (stats.unreadMsgs) badge.title = 'Непрочитанные сообщения';
+          nav.appendChild(badge);
+        }
+      }
+      return;
+    }
     const openTask = state.selectedTaskId && findTaskById(state.selectedTaskId);
     if (openTask && state.drawerTab === 'comments' && payload.event &&
         payload.event.kind === 'question_added' && payload.event.task_id === openTask.id) {
@@ -618,37 +652,73 @@ APP_JS = r"""(() => {
     if (txt) txt.textContent = state.sseConnected ? 'В сети • SSE' : 'Переподключение...';
   }
 
+  // Use the initial SSE payload as the first read. Keep HTTP fallback for
+  // older browsers, proxy buffering or an unavailable event stream.
+  function initialTasks(actor) {
+    if (typeof EventSource === 'undefined') return api('/api/tasks?only_mine=false');
+    return new Promise((resolve, reject) => {
+      let waiting = true;
+      const fallback = () => {
+        waiting = false;
+        if (state.user !== actor) return resolve([]);
+        api('/api/tasks?only_mine=false').then(resolve, reject);
+      };
+      const timer = setTimeout(fallback, 2500);
+      try {
+        connectSSE((tasks) => {
+          if (!waiting) return false;
+          clearTimeout(timer);
+          waiting = false;
+          resolve(tasks);
+          return true;
+        });
+      } catch (_) {
+        clearTimeout(timer);
+        fallback();
+      }
+    });
+  }
+
   async function loadTasks() {
+    const actor = state.user;
+    const before = state.tasks;
     const tasks = await api('/api/tasks?only_mine=false');
-    state.tasks = Array.isArray(tasks) ? tasks : [];
+    if (actor !== state.user) return;
+    if (state.tasks === before) state.tasks = Array.isArray(tasks) ? tasks : [];
     if (state.archivedLoaded || state.filterScope === 'archived') {
       const arc = await api('/api/tasks?only_mine=false&archived=only');
+      if (state.user !== actor) return;
       state.archivedTasks = Array.isArray(arc) ? arc : [];
       state.archivedLoaded = true;
     }
   }
 
-  async function refreshData() {
+  async function refreshData(initial = false) {
+    const actor = state.user;
+    const before = state.tasks;
     state.loading = true;
     state.error = '';
     render();
     try {
       const reqs = [
-        api('/api/tasks?only_mine=false'),
+        initial ? initialTasks(actor) : api('/api/tasks?only_mine=false'),
         api('/api/departments'),
         api('/api/users'),
       ];
       const [tasks, departments, users] = await Promise.all(reqs);
-      state.tasks = Array.isArray(tasks) ? tasks : [];
+      if (state.user !== actor) return;
+      if (state.tasks === before) state.tasks = Array.isArray(tasks) ? tasks : [];
       state.departments = Array.isArray(departments) ? departments : [];
       state.users = Array.isArray(users) ? users : [];
       if (state.filterScope === 'archived') {
         const arc = await api('/api/tasks?only_mine=false&archived=only');
+        if (state.user !== actor) return;
         state.archivedTasks = Array.isArray(arc) ? arc : [];
         state.archivedLoaded = true;
       }
       state.loading = false;
     } catch (err) {
+      if (state.user !== actor) return;
       state.loading = false;
       state.error = err.message || 'Не удалось загрузить данные';
     }
@@ -667,9 +737,8 @@ APP_JS = r"""(() => {
     applyTheme(state.theme);
     try {
       state.user = await api('/api/me');
-      await refreshData();
+      await refreshData(true);
       openServerLink();
-      connectSSE();
     } catch (_) {
       clearSession();
     }
@@ -710,17 +779,21 @@ APP_JS = r"""(() => {
   }
 
   async function loadArchivedTasks() {
+    const actor = state.user;
     state.loading = true;
     render();
     try {
       const arc = await api('/api/tasks?only_mine=false&archived=only');
+      if (state.user !== actor) return;
       state.archivedTasks = Array.isArray(arc) ? arc : [];
       state.archivedLoaded = true;
     } catch (err) {
-      toast(err.message, 'error');
+      if (state.user === actor) toast(err.message, 'error');
     } finally {
-      state.loading = false;
-      render();
+      if (state.user === actor) {
+        state.loading = false;
+        render();
+      }
     }
   }
 
@@ -785,9 +858,8 @@ APP_JS = r"""(() => {
       const data = await api('/api/login', { method: 'POST', json: { login, password, remember } });
       state.user = data.user;
       localStorage.setItem('tw_session_change', String(Date.now()));
-      await refreshData();
+      await refreshData(true);
       openServerLink();
-      connectSSE();
       toast(`Добро пожаловать, ${state.user.full_name}`, 'success');
     } catch (err) {
       if (errEl) {

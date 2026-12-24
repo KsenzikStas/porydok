@@ -981,7 +981,7 @@ class ScrollableFrame(tk.Frame):
 #  Форма входа и настроек (работает и как самостоятельное окно, и как диалог)
 # =========================================================================
 def _populate_login_form(win: tk.Misc, cfg: Dict[str, Any], on_done):
-    p = THEMES.get(cfg.get("theme"), THEMES["light"])
+    p = THEMES[resolved_theme(cfg)]
     surf, alt, ink, muted = p["surface"], p["surface_alt"], p["ink"], p["muted"]
     accent = system_color(cfg)
     win.configure(bg=surf)
@@ -1753,6 +1753,26 @@ class TaskQuestionsDialog(tk.Toplevel):
 # =========================================================================
 #  Главный виджет Windows 10/11
 # =========================================================================
+def windows_theme():
+    if sys.platform == "win32":
+        try:
+            import winreg
+            key_name = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_name) as key:
+                if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0:
+                    return "dark"
+        except OSError:
+            pass
+    return "light"
+
+
+def resolved_theme(cfg):
+    value = cfg.get("theme")
+    if value == "system":
+        return windows_theme()
+    return "dark" if value == "dark" else "light"
+
+
 def system_color(cfg):
     custom = cfg.get("custom_color")
     if isinstance(custom, str) and len(custom) == 7 and custom.startswith("#"):
@@ -2334,6 +2354,7 @@ THEMES = {
 }
 
 DENSITIES = {
+    "spacious": {"card_pad": (14, 11), "card_pady": 6, "info_pady": (6, 1), "row_h": 44, "title_font": ("Segoe UI", 11, "bold")},
     "compact": {"card_pad": (10, 5), "card_pady": 2, "info_pady": (2, 0), "row_h": 30, "title_font": ("Segoe UI", 9, "bold")},
     "comfortable": {"card_pad": (12, 8), "card_pady": 4, "info_pady": (4, 0), "row_h": 36, "title_font": ("Segoe UI", 10, "bold")},
 }
@@ -2569,8 +2590,8 @@ class DesktopTaskWidget:
         self.user_department_id: Optional[int] = cfg.get("user_department_id")
         self.is_admin = False
         self.review_enabled = False
-        self.theme: str = "dark" if cfg.get("theme") == "dark" else "light"
-        self.density: str = "compact" if cfg.get("density") == "compact" else "comfortable"
+        self.theme: str = resolved_theme(cfg)
+        self.density: str = cfg.get("density") if cfg.get("density") in DENSITIES else "comfortable"
         self.pal: Dict[str, Any] = THEMES[self.theme]
         self.dpi_scale: float = _dpi_scale(root)
         self.icons = {k: glyph(k, self.pal["muted"], self.pal["bg"], scale=self.dpi_scale) for k in ("tasks", "calendar", "table", "search", "pin", "dots", "chat", "alpha")}
@@ -3092,6 +3113,8 @@ class DesktopTaskWidget:
         return "break"
 
     def _check_accent(self):
+        if self.cfg.get("theme") == "system" and resolved_theme(self.cfg) != self.theme:
+            self._apply_theme()
         self._paint_accent()
         self._after(15000, self._check_accent)
 
@@ -3120,8 +3143,8 @@ class DesktopTaskWidget:
 
     def _apply_theme(self, initial: bool = False):
         old = self.pal
-        self.theme = "dark" if self.cfg.get("theme") == "dark" else "light"
-        self.density = "compact" if self.cfg.get("density") == "compact" else "comfortable"
+        self.theme = resolved_theme(self.cfg)
+        self.density = self.cfg.get("density") if self.cfg.get("density") in DENSITIES else "comfortable"
         p = self.pal = THEMES[self.theme]
         dens = DENSITIES[self.density]
         bg, surf, alt, hov, brd, ink, muted = (
@@ -3258,7 +3281,7 @@ class DesktopTaskWidget:
 
         # Theme & Density section
         tk.Label(form, text="Тема и плотность", font=FONT_HEADER, bg=surf, fg=ink).pack(anchor="w")
-        theme_var = tk.StringVar(value=self.theme)
+        theme_var = tk.StringVar(value=self.cfg.get("theme", self.theme))
         density_var = tk.StringVar(value=self.density)
 
         def on_style_change():
@@ -3269,7 +3292,7 @@ class DesktopTaskWidget:
         t_row = tk.Frame(form, bg=surf)
         t_row.pack(fill="x", pady=(6, 4))
         tk.Label(t_row, text="Тема:", font=FONT_SMALL_BOLD, bg=surf, fg=muted, width=11, anchor="w").pack(side="left")
-        for val, lbl in (("light", "Светлая"), ("dark", "Тёмная")):
+        for val, lbl in (("light", "Светлая"), ("dark", "Тёмная"), ("system", "Как в Windows")):
             tk.Radiobutton(t_row, text=lbl, value=val, variable=theme_var, command=on_style_change,
                            bg=surf, fg=ink, selectcolor=surf, activebackground=surf, activeforeground=ink,
                            font=FONT_SMALL, cursor="hand2").pack(side="left", padx=(0, 14))
@@ -3277,7 +3300,7 @@ class DesktopTaskWidget:
         d_row = tk.Frame(form, bg=surf)
         d_row.pack(fill="x", pady=(0, 12))
         tk.Label(d_row, text="Карточки:", font=FONT_SMALL_BOLD, bg=surf, fg=muted, width=11, anchor="w").pack(side="left")
-        for val, lbl in (("comfortable", "Комфортные"), ("compact", "Компактные")):
+        for val, lbl in (("compact", "Компактные"), ("comfortable", "Обычные"), ("spacious", "Крупные")):
             tk.Radiobutton(d_row, text=lbl, value=val, variable=density_var, command=on_style_change,
                            bg=surf, fg=ink, selectcolor=surf, activebackground=surf, activeforeground=ink,
                            font=FONT_SMALL, cursor="hand2").pack(side="left", padx=(0, 14))

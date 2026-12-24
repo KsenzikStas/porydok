@@ -188,7 +188,7 @@ class SQLiteTaskStore:
         self._task_json_cache_revision = None
         self._cache_hits = self._cache_misses = 0
         # Bound concurrent encodes and avoid duplicate work for the same account.
-        self._encoders = [threading.Lock() for _ in range(8)]
+        self._encoders = [threading.Lock() for _ in range(2)]
         self._task_json_cache_bytes = 0
         self._init_db()
 

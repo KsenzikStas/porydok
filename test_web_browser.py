@@ -30,6 +30,9 @@ class WebBrowserTest(unittest.TestCase):
                         page = browser.new_page(viewport={'width':1440,'height':900})
                         page_errors = []
                         page.on('pageerror', lambda error: page_errors.append(str(error)))
+                        task_gets = []
+                        page.on('request', lambda req: task_gets.append(req.url)
+                                if req.method == 'GET' and '/api/tasks?' in req.url else None)
                         def login(login_name, password):
                             page.goto(base, wait_until='domcontentloaded')
                             expect(page.locator('#loginForm')).to_be_visible(timeout=10000)
@@ -43,6 +46,12 @@ class WebBrowserTest(unittest.TestCase):
                         row = page.locator('tr[data-open-task="%s"]' % task_id)
                         expect(row).to_be_visible()
                         expect(page.locator('tr[data-open-task="%s"]' % restricted['id'])).to_be_visible()
+                        self.assertEqual(task_gets, [], "SSE already supplied the initial list")
+                        page.evaluate("document.querySelector('#globalSearch').dataset.kept = 'true'")
+                        code, _ = _api(base, 'PATCH', '/api/tasks/'+restricted['id'], token, {'title':'Changed in place'})
+                        self.assertEqual(code, 200)
+                        expect(page.locator('tr[data-open-task="%s"]' % restricted['id'])).to_contain_text('Changed in place')
+                        expect(page.locator('#globalSearch')).to_have_attribute('data-kept', 'true')
                         page.locator('#globalSearch').fill('Browser fixture 0')
                         expect(row).to_be_visible()
                         expect(page.locator('tr[data-open-task="%s"]' % restricted['id'])).to_have_count(0)
@@ -64,6 +73,15 @@ class WebBrowserTest(unittest.TestCase):
                         expect(page.locator('tr[data-open-task="%s"]' % restricted['id'])).to_have_count(0)
                         page.locator('.sidebar-footer-actions [data-action=logout]').click()
                         expect(page.locator('#loginForm')).to_be_visible(timeout=10000)
+                        # Without EventSource an ordinary HTTP read must still populate the list.
+                        page.add_init_script("window.EventSource = undefined")
+                        page.goto(base, wait_until='domcontentloaded')
+                        page.locator('#loginInput').fill('employee')
+                        page.locator('#passInput').fill('fixture-employee-password')
+                        page.locator('#loginForm button[type=submit]').click()
+                        page.locator('.sidebar-nav [data-nav=tasks]').click()
+                        expect(row).to_be_visible(timeout=10000)
+                        self.assertTrue(task_gets)
                         self.assertEqual(page_errors, [])
                     finally:
                         browser.close()

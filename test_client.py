@@ -374,6 +374,22 @@ class ClientTest(unittest.TestCase):
         self.root.update()
         self.assertTrue(app.search.winfo_ismapped())
 
+    def test_system_theme_tracks_windows_without_changing_user_choice(self):
+        app = self.app
+        app.cfg.update(theme="system", density="spacious")
+        with patch.object(client, "windows_theme", return_value="dark"):
+            app._apply_theme()
+            self.assertEqual(app.theme, "dark")
+            self.assertEqual(app.density, "spacious")
+        with patch.object(client, "windows_theme", return_value="light"):
+            app._check_accent()
+            self.assertEqual(app.theme, "light")
+            self.assertEqual(app.cfg["theme"], "system")
+            app._toggle_theme()
+            app._check_accent()
+            self.assertEqual(app.theme, "dark")
+            self.assertEqual(app.cfg["theme"], "dark")
+
     def test_theme_and_density(self):
         app = self.app
         self.assertEqual(app.theme, "light")

@@ -1030,6 +1030,13 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         sys.stdout.write(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {self.address_string()} - {msg}\n")
         sys.stdout.flush()
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Browser navigated away or the client closed a keep-alive connection.
+            self.close_connection = True
+
     def send_response(self, code, message=None):
         with self.server._stats_lock:
             self.server._responses += 1
@@ -1250,13 +1257,14 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 if ((limit is not None and not 1 <= limit <= 500) or offset < 0
                         or (offset and limit is None)):
                     raise ValueError()
+            except ValueError:
+                self._send_json(400, {"detail": "Укажите limit от 1 до 500 и неотрицательный offset"})
+                return
+            try:
                 body = self.server.store.list_tasks_json_for_user(
                     user, only_mine=only_mine, archived_mode=archived_mode, limit=limit, offset=offset)
                 with self.server._stats_lock:
                     self.server._task_ms.append((time.monotonic() - started) * 1000)
-            except ValueError:
-                self._send_json(400, {"detail": "Укажите limit от 1 до 500 и неотрицательный offset"})
-                return
             except PermissionError as exc:
                 self._send_json(403, {"detail": str(exc)})
                 return
