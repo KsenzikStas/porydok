@@ -2041,10 +2041,36 @@ def run_server() -> None:
             signal.signal(signal.SIGBREAK, old_break_handler)
 
 
+def configure_console_output() -> None:
+    """Keep interactive console encoding; write redirected logs as UTF-8.
+
+    A frozen Windows EXE may ignore PYTHONIOENCODING and otherwise inherit
+    a legacy ANSI code page for redirected streams. Configure them before
+    startup diagnostics (including errors), without changing console input.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="backslashreplace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            # Embedded callers may supply a stream without reconfigure().
+            pass
+
+
 if __name__ == "__main__":
+    configure_console_output()
     try:
         run_server()
     except Exception:
-        print("\n[ОШИБКА ЗАПУСКА СЕРВЕРА]")
+        print("\n[ОШИБКА ЗАПУСКА СЕРВЕРА]", file=sys.stderr)
         traceback.print_exc()
-        input("\nНажмите Enter, чтобы закрыть окно...")
+        if sys.stdin is not None and sys.stdin.isatty():
+            try:
+                input("\nНажмите Enter, чтобы закрыть окно...")
+            except EOFError:
+                pass
+        sys.exit(1)
