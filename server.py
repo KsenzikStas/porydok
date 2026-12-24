@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+from collections import deque
 import datetime
 import hashlib
 import html
@@ -25,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from storage import ConflictError, MANAGER_ROLES, MAX_ATTACHMENT_BYTES, RateLimitError, SQLiteTaskStore, normalize_text
-from web_ui import APP_CSS, APP_JS, THEME_JS, render_web_panel
+from web_ui import APP_CSS, APP_JS, THEME_JS, UI_VERSION, render_web_panel
 
 if getattr(sys, "frozen", False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -891,6 +892,27 @@ class EventBroker:
                 sys.stderr.write(f"[SSE] Сбой доставки подписчику sub={str(sub_id)[:8]} uid={uid}: {type(exc).__name__}\n")
 
 
+def _resident_bytes() -> Optional[int]:
+    """Current process working set. Missing OS counters are not an error."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            class Counters(ctypes.Structure):
+                _fields_ = [("size", ctypes.c_uint32), ("faults", ctypes.c_uint32),
+                            ("peak", ctypes.c_size_t), ("working", ctypes.c_size_t),
+                            ("other", ctypes.c_size_t * 6)]
+            stats = Counters()
+            stats.size = ctypes.sizeof(stats)
+            if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(stats), stats.size):
+                return stats.working
+        elif sys.platform.startswith("linux"):
+            with open("/proc/self/statm", encoding="ascii") as f:
+                return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 class TaskHTTPServer(ThreadingHTTPServer):
     # Bounded listen backlog for synchronized desktop reconnects; the separate
     # MAX_CONNECTIONS semaphore still limits active workers. Default TCPServer backlog is 5.
@@ -901,12 +923,43 @@ class TaskHTTPServer(ThreadingHTTPServer):
                  tls_context: Optional[ssl.SSLContext] = None):
         self.store = store
         self.tls_context = tls_context
+        self._stats_lock = threading.Lock()
+        self._started = self._sample_time = time.monotonic()
+        self._sample_cpu = time.process_time()
+        self._cpu_percent = None
+        self._task_ms = deque(maxlen=200)
+        self._recent_errors = deque(maxlen=12)
+        self._responses = 0
         self._connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._sse_connections = threading.BoundedSemaphore(MAX_SSE_CONNECTIONS)
         self._login_lock = threading.Lock()
         self._login_attempts: Dict[Tuple[str, str], List[float]] = {}
         super().__init__(server_address, TaskRequestHandler)
         self.broker = EventBroker(store)
+
+    def metrics(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            now = time.monotonic()
+            elapsed = now - self._sample_time
+            if elapsed >= 1:
+                cpu = time.process_time()
+                self._cpu_percent = round(100 * (cpu - self._sample_cpu) / elapsed / (os.cpu_count() or 1), 2)
+                self._sample_time, self._sample_cpu = now, cpu
+            samples = sorted(self._task_ms)
+            result = dict(version=UI_VERSION, uptime=int(now - self._started),
+                          cpu=self._cpu_percent, responses=self._responses,
+                          errors=list(reversed(self._recent_errors)), samples=len(samples),
+                          task_p95=round(samples[(95 * len(samples) - 1) // 100], 1) if samples else None)
+        def size(path):
+            try:
+                return os.path.getsize(path)
+            except OSError:
+                return 0
+        result.update(rss=_resident_bytes(), streams=self.broker.online_count(),
+                      capacity=MAX_SSE_CONNECTIONS, port=self.server_address[1],
+                      tls=self.tls_context is not None, cache=self.store.cache_metrics(),
+                      database=size(self.store.db_path), wal=size(str(self.store.db_path) + "-wal"))
+        return result
 
     def allow_login(self, login: str, ip: str) -> bool:
         now = time.monotonic()
@@ -976,6 +1029,14 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         msg = re.sub(r"(token=)[^&\s]+", r"\1***", msg)
         sys.stdout.write(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {self.address_string()} - {msg}\n")
         sys.stdout.flush()
+
+    def send_response(self, code, message=None):
+        with self.server._stats_lock:
+            self.server._responses += 1
+            if code >= 400:
+                # Do not log paths, query strings, credentials, names or bodies.
+                self.server._recent_errors.append({"at": int(time.time()), "status": int(code)})
+        super().send_response(code, message)
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1158,6 +1219,13 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         if not user:
             return
 
+        if path == "/api/admin/metrics":
+            if user["role"] != "admin":
+                self._send_json(403, {"detail": "Только для администратора"})
+                return
+            self._send_json(200, self.server.metrics())
+            return
+
         if path == "/api/me":
             self._send_json(200, user)
             return
@@ -1176,7 +1244,19 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             if archived_mode not in ("active", "only", "all"):
                 archived_mode = "active"
             try:
-                body = self.server.store.list_tasks_json_for_user(user, only_mine=only_mine, archived_mode=archived_mode)
+                started = time.monotonic()
+                limit = int(qs["limit"][0]) if "limit" in qs else None
+                offset = int(qs.get("offset", ["0"])[0])
+                if ((limit is not None and not 1 <= limit <= 500) or offset < 0
+                        or (offset and limit is None)):
+                    raise ValueError()
+                body = self.server.store.list_tasks_json_for_user(
+                    user, only_mine=only_mine, archived_mode=archived_mode, limit=limit, offset=offset)
+                with self.server._stats_lock:
+                    self.server._task_ms.append((time.monotonic() - started) * 1000)
+            except ValueError:
+                self._send_json(400, {"detail": "Укажите limit от 1 до 500 и неотрицательный offset"})
+                return
             except PermissionError as exc:
                 self._send_json(403, {"detail": str(exc)})
                 return

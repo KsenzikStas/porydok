@@ -452,6 +452,7 @@ APP_JS = r"""(() => {
     state.sidebarOpen = false;
     state.taskHistory = [];
     state.importFile = state.importPreview = state.importResult = null;
+    resetMetrics();
     state.user = null;
     state.tasks = [];
     state.archivedTasks = [];
@@ -654,11 +655,20 @@ APP_JS = r"""(() => {
     render();
   }
 
+  function openServerLink() {
+    if (location.hash === '#server' && state.user && state.user.role === 'admin') {
+      state.page = 'server';
+      render();
+      fetchMetrics();
+    }
+  }
+
   async function initSession() {
     applyTheme(state.theme);
     try {
       state.user = await api('/api/me');
       await refreshData();
+      openServerLink();
       connectSSE();
     } catch (_) {
       clearSession();
@@ -776,6 +786,7 @@ APP_JS = r"""(() => {
       state.user = data.user;
       localStorage.setItem('tw_session_change', String(Date.now()));
       await refreshData();
+      openServerLink();
       connectSSE();
       toast(`Добро пожаловать, ${state.user.full_name}`, 'success');
     } catch (err) {
@@ -2069,6 +2080,85 @@ APP_JS = r"""(() => {
   // =========================================================================
   // Rendering: Admin (Departments & Users) View
   // =========================================================================
+  // Admin-only monitoring. Poll only while this tab is visible and on the server page.
+  let metricsTimer, metricsActor, metricsSnapshot, metricsError = '';
+  function resetMetrics() {
+    clearTimeout(metricsTimer);
+    metricsActor = metricsSnapshot = null;
+    metricsError = '';
+  }
+
+  async function fetchMetrics() {
+    clearTimeout(metricsTimer);
+    const actor = state.user;
+    if (!actor || actor.role !== 'admin' || state.page !== 'server' || metricsActor) return;
+    if (document.hidden) {
+      metricsTimer = setTimeout(fetchMetrics, 10000);
+      return;
+    }
+    metricsActor = actor;
+    try {
+      const data = await api('/api/admin/metrics');
+      if (state.user !== actor) return;
+      metricsSnapshot = data;
+      metricsError = '';
+    } catch (e) {
+      if (state.user === actor) metricsError = e.message;
+    } finally {
+      if (metricsActor === actor) metricsActor = null;
+      if (state.user === actor && state.page === 'server') {
+        const panel = document.getElementById('serverMetrics');
+        if (panel) panel.innerHTML = metricsCards();
+        metricsTimer = setTimeout(fetchMetrics, 10000);
+      }
+    }
+  }
+
+  function metricsCards() {
+    const m = metricsSnapshot;
+    if (metricsError) return `<p role="alert" class="field-hint">Обновить показатели не удалось. ${esc(metricsError)}</p>`;
+    if (!m) return '<p role="status" class="field-hint">Загружаем показатели…</p>';
+    const elapsed = Math.floor(m.uptime / 3600) + ' ч ' + Math.floor(m.uptime / 60) % 60 + ' мин';
+    const cache = m.cache;
+    const total = cache.hits + cache.misses;
+    const tiles = [
+      ['Подключения SSE', m.streams + ' / ' + m.capacity, 'Открытые потоки событий'],
+      ['Загрузка CPU', m.cpu == null ? '—' : m.cpu + ' %', 'Процесс сервера, доля всех ядер'],
+      ['Память', m.rss == null ? '—' : formatBytes(m.rss), 'Рабочий набор процесса'],
+      ['Получение задач · p95', m.task_p95 == null ? '—' : m.task_p95 + ' мс', 'Формирование ответа · замеров ' + m.samples],
+      ['База данных', formatBytes(m.database), 'Журнал WAL · ' + formatBytes(m.wal)],
+      ['Попадания в кэш', total ? Math.round(cache.hits * 100 / total) + ' %' : '—', cache.entries + ' записей · ' + formatBytes(cache.bytes)],
+    ];
+    return `
+      <div class="server-strip">
+        <span class="badge badge-success"><span class="badge-dot"></span>Сервер доступен</span>
+        <span>Порядок ${esc(m.version)}</span>
+        <span>${m.tls ? 'HTTPS' : 'HTTP · локально'} · порт ${esc(m.port)}</span>
+        <span>Без перезапуска ${esc(elapsed)}</span>
+      </div>
+      <div class="server-grid">${tiles.map(([label, value, note]) => `
+        <section class="card card-body">
+          <h3 class="card-title">${esc(label)}</h3>
+          <div class="server-number tabular">${esc(value)}</div>
+          <span class="card-subtitle">${esc(note)}</span>
+        </section>`).join('')}</div>
+      <section class="card card-body">
+        <h3 class="card-title">Последние ошибки HTTP</h3>
+        <p class="card-subtitle">Всего ответов с запуска · ${esc(m.responses)}. В журнале хранятся только время и код последних 12 ошибок.</p>
+        ${m.errors.length ? `<div class="server-strip">${m.errors.map(e => `<span class="badge badge-warning tabular">${esc(new Date(e.at * 1000).toLocaleTimeString('ru-RU'))} · HTTP ${esc(e.status)}</span>`).join('')}</div>` : '<p class="field-hint">Ошибок пока нет</p>'}
+      </section>`;
+  }
+
+  function renderServer() {
+    return `
+      <div class="server-tools">
+        <button type="button" class="btn btn-primary" data-action="download-backup" ${state.backupBusy ? 'disabled' : ''}>${I.database} Резервная копия</button>
+        <button type="button" class="btn btn-secondary" data-nav="admin">Сотрудники и обновления</button>
+        <a class="btn btn-secondary" href="/#server" target="_blank" rel="noopener">Открыть отдельно</a>
+      </div>
+      <div id="serverMetrics">${metricsCards()}</div>`;
+  }
+
   function renderAdmin() {
     const q = state.userSearch.trim().toLowerCase();
     const filteredUsers = state.users.filter((u) => {
@@ -2194,7 +2284,7 @@ APP_JS = r"""(() => {
                     </div>
                     <div class="field">
                       <label class="field-label" for="updVersion">Версия клиента *</label>
-                      <input id="updVersion" name="version" type="text" class="input" required placeholder="Например: 7.3.1" value="${esc(upd.version || '7.3.1')}">
+                      <input id="updVersion" name="version" type="text" class="input" required placeholder="Например: 7.4.1" value="${esc(upd.version || '7.4.1')}">
                     </div>
                   </div>
                   <div class="field-row" style="align-items:flex-end;">
@@ -2732,6 +2822,7 @@ APP_JS = r"""(() => {
       calendar: { title: 'Календарь сроков', sub: 'Планирование и контроль дедлайнов' },
       import: { title: 'Импорт из Word', sub: 'Загрузка ежемесячного плана (.docx)' },
       reports: { title: 'Отчёты', sub: 'Выгрузка поручений в Word (.docx) и CSV' },
+      server: { title: 'Сервер', sub: 'Обновление показателей каждые 10 секунд' },
       admin: { title: 'Команда и отделы', sub: 'Подразделения, роли и учётные записи' },
     }[state.page] || { title: 'Порядок', sub: '' };
 
@@ -2747,6 +2838,7 @@ APP_JS = r"""(() => {
     }
     if (isAdminOrUnit()) adminNav.push({ id: 'admin', label: 'Команда и отделы', icon: I.users, count: state.users.length || '' });
 
+    if (state.user.role === 'admin') adminNav.push({ id: 'server', label: 'Сервер', icon: I.database, count: '' });
     let viewHtml = '';
     if (state.page === 'dashboard') viewHtml = renderDashboard();
     else if (state.page === 'tasks') viewHtml = renderTasks();
@@ -2754,6 +2846,7 @@ APP_JS = r"""(() => {
     else if (state.page === 'import') viewHtml = renderImport();
     else if (state.page === 'reports') viewHtml = renderReports();
     else if (state.page === 'admin') viewHtml = renderAdmin();
+    else if (state.page === 'server' && state.user.role === 'admin') viewHtml = renderServer();
 
     return `
       <a href="#mainContent" class="skip-link">Перейти к содержимому</a>
@@ -3182,6 +3275,7 @@ APP_JS = r"""(() => {
 
     if (target.dataset.nav) {
       state.page = target.dataset.nav;
+      if (state.page === 'server') fetchMetrics();
       state.sidebarOpen = false;
       if (state.page === 'admin' && isAdminOrUnit()) loadClientUpdateInfo().then(() => render());
       render();
@@ -3290,7 +3384,10 @@ APP_JS = r"""(() => {
       render();
       window.scrollTo(0, 0);
     }
-    else if (act === 'refresh') refreshData();
+    else if (act === 'refresh') {
+      if (state.page === 'server') fetchMetrics();
+      else refreshData();
+    }
     else if (act === 'open-sidebar') { state.sidebarOpen = true; render(); }
     else if (act === 'close-sidebar') { state.sidebarOpen = false; render(); }
     else if (act === 'close-drawer') { state.selectedTaskId = null; render(); }

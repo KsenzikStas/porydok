@@ -6,7 +6,7 @@ import html
 from web_app import APP_JS
 from web_styles import APP_CSS
 
-UI_VERSION = "7.3.0"
+UI_VERSION = "7.4.0"
 THEME_JS = """(function() {
   var t = localStorage.getItem('tw_theme');
   if (t !== 'dark' && t !== 'light') {

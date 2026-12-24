@@ -51,6 +51,12 @@ jobs:
           python -m pip install playwright==1.62.0
           python -m playwright install --with-deps chromium --only-shell
           python -B -m unittest -v test_web_browser
+      - name: Compare full responses and first pages on synthetic loopback data
+        if: runner.os == 'Linux'
+        run: |
+          python -B benchmark_local.py --clients 50 --tasks 5000 --user-mode distinct --rich
+          python -B benchmark_local.py --clients 50 --tasks 5000 --user-mode distinct --rich --limit 100
+          python -B benchmark_sse.py --tasks 5000
       - name: Save synthetic web UI screenshots
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

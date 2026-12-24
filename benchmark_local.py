@@ -127,11 +127,12 @@ def server_worker(pipe, task_count: int, clients: int, user_mode: str, rich: boo
         pipe.close()
 
 
-def read_list(port: int, token: str, timeout: float, decode: bool = False):
+def read_list(port: int, token: str, timeout: float, decode: bool = False, limit: int = 0):
     """Use direct HTTPConnection to force loopback and avoid environment proxies."""
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
-        conn.request('GET', '/api/tasks?only_mine=false', headers={'Authorization': 'Bearer ' + token,
+        url = '/api/tasks?only_mine=false' + (f'&limit={limit}' if limit else '')
+        conn.request('GET', url, headers={'Authorization': 'Bearer ' + token,
                                                                 'Connection': 'close'})
         response = conn.getresponse()
         if response.status != 200:
@@ -156,7 +157,7 @@ def read_list(port: int, token: str, timeout: float, decode: bool = False):
         conn.close()
 
 
-def run_case(ctx, task_count: int, clients: int, rounds: int, timeout: float, user_mode: str, rich: bool) -> Dict[str, Any]:
+def run_case(ctx, task_count: int, clients: int, rounds: int, timeout: float, user_mode: str, rich: bool, limit: int = 0) -> Dict[str, Any]:
     parent, child = ctx.Pipe()
     proc = ctx.Process(target=server_worker, args=(child, task_count, clients, user_mode, rich))
     proc.start()
@@ -169,8 +170,9 @@ def run_case(ctx, task_count: int, clients: int, rounds: int, timeout: float, us
         if 'error' in ready:
             raise RuntimeError(ready['error'])
         port, tokens = ready['port'], ready['tokens']
-        _, warm = read_list(port, tokens[0], timeout, decode=True)
-        if not isinstance(warm, list) or len(warm) != task_count:
+        result['limit'] = limit
+        _, warm = read_list(port, tokens[0], timeout, decode=True, limit=limit)
+        if not isinstance(warm, list) or len(warm) != min(limit or task_count, task_count):
             raise RuntimeError('warmup task count mismatch')
         del warm
         result['peak_rss_before_mib'] = ready['peak_rss_before_mib']
@@ -186,7 +188,7 @@ def run_case(ctx, task_count: int, clients: int, rounds: int, timeout: float, us
                     try:
                         gate.wait(timeout=15)
                         t0 = time.perf_counter()
-                        size, _ = read_list(port, tokens[index % len(tokens)], timeout)
+                        size, _ = read_list(port, tokens[index % len(tokens)], timeout, limit=limit)
                         return (time.perf_counter() - t0) * 1000, size, None
                     except Exception as exc:
                         return None, 0, f'{type(exc).__name__}: {exc}'
@@ -245,7 +247,10 @@ def main() -> int:
     parser.add_argument('--rich', action='store_true')
     parser.add_argument('--rounds', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=60, help='socket inactivity timeout, seconds')
+    parser.add_argument('--limit', type=int, default=0, help='0 for the legacy full response, 1–500 for a page')
     args = parser.parse_args()
+    if not 0 <= args.limit <= 500:
+        parser.error('limit must be 0–500')
     if max(args.clients) > 100 or max(args.tasks) > 5000 or not 1 <= args.rounds <= 5 or not 1 <= args.timeout <= 120:
         parser.error('limit: 100 simultaneous clients, 5000 tasks, 1–5 rounds, 1–120s timeout per socket')
     ctx = multiprocessing.get_context('spawn')  # also exercises the Windows worker model
@@ -253,7 +258,7 @@ def main() -> int:
     for user_mode in (('same','distinct') if args.user_mode == 'both' else (args.user_mode,)):
         for tasks in args.tasks:
             for clients in args.clients:
-                result = run_case(ctx, tasks, clients, args.rounds, args.timeout, user_mode, args.rich)
+                result = run_case(ctx, tasks, clients, args.rounds, args.timeout, user_mode, args.rich, args.limit)
                 print(json.dumps(result, ensure_ascii=False), flush=True)
                 failed = failed or 'error' in result or result.get('failed', 0) > 0
     return int(failed)

@@ -186,6 +186,9 @@ class SQLiteTaskStore:
         self._lock = threading.RLock()
         self._task_json_cache = OrderedDict()  # key: user identity + permissions + filters
         self._task_json_cache_revision = None
+        self._cache_hits = self._cache_misses = 0
+        # Bound concurrent encodes and avoid duplicate work for the same account.
+        self._encoders = [threading.Lock() for _ in range(8)]
         self._task_json_cache_bytes = 0
         self._init_db()
 
@@ -387,7 +390,23 @@ class SQLiteTaskStore:
                 # Sessions are intentionally absent: touching a session does not alter a task view.
                 # The triggers also cover direct SQL writes, imports, and foreign-key cascades.
                 conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('task_view_revision','0')")
-                for table in ("tasks", "task_messages", "task_message_reads", "task_attachments",
+                # Read receipts change unread_count only for their owner. Replace
+                # 7.3's global triggers in the same schema-upgrade transaction.
+                for action, refs in (("INSERT", ["NEW"]), ("DELETE", ["OLD"]), ("UPDATE", ["OLD", "NEW"])):
+                    name = "task_view_revision_task_message_reads_" + action.lower()
+                    conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                    statements = ""
+                    for ref in refs:
+                        key = f"'read_revision:' || {ref}.user_id"
+                        statements += f"""
+                            INSERT OR IGNORE INTO meta(key,value) VALUES ({key},'0');
+                            UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = {key};
+                        """
+                    guard = ("WHEN OLD.user_id != NEW.user_id OR OLD.task_id != NEW.task_id "
+                             "OR OLD.last_read_seq != NEW.last_read_seq") if action == "UPDATE" else ""
+                    conn.execute(f"""CREATE TRIGGER {name} AFTER {action} ON task_message_reads
+                                     {guard} BEGIN {statements} END""")
+                for table in ("tasks", "task_messages", "task_attachments",
                               "task_coassignees", "users", "departments"):
                     for action in ("INSERT", "UPDATE", "DELETE"):
                         conn.execute(f"""CREATE TRIGGER IF NOT EXISTS task_view_revision_{table}_{action.lower()}
@@ -1348,36 +1367,48 @@ class SQLiteTaskStore:
             finally:
                 conn.close()
 
-    def list_tasks_json_for_user(self, user: Dict[str, Any], only_mine: bool = False,
-                                 archived_mode: str = "active") -> bytes:
-        """Bounded per-user JSON cache for GET only, never reused for another user or role.
-
-        Authentication is still performed on every HTTP request. Recheck user access and
-        revision in the same read snapshot as hydration; any task-view write invalidates
-        all cached bodies transactionally (including a commit by an external SQLite writer).
-        """
+    def cache_metrics(self) -> Dict[str, int]:
         with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN")
-                current = self._get_user_locked(conn, int(user["id"]))
-                if (not current or not current["is_active"] or current["role"] != user["role"]
-                        or current["department_id"] != user["department_id"]):
-                    raise PermissionError("Права пользователя изменились; повторите вход")
-                row = conn.execute("SELECT value FROM meta WHERE key = 'task_view_revision'").fetchone()
-                revision = row[0] if row is not None else None
-                if revision is None or revision != self._task_json_cache_revision:
-                    self._task_json_cache.clear()
-                    self._task_json_cache_bytes = 0
-                    self._task_json_cache_revision = revision
-                key = (int(current["id"]), current["role"], current["department_id"], bool(only_mine), archived_mode)
-                cached = self._task_json_cache.get(key)
-                if cached is not None:
-                    self._task_json_cache.move_to_end(key)
-                    return cached
-                data = self._list_tasks_for_user(conn, current, only_mine, archived_mode)
-                body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                if revision is not None and len(body) <= TASK_JSON_CACHE_MAX_BYTES:
+            return dict(entries=len(self._task_json_cache), bytes=self._task_json_cache_bytes,
+                        hits=self._cache_hits, misses=self._cache_misses)
+
+    def list_tasks_json_for_user(self, user: Dict[str, Any], only_mine: bool = False,
+                                 archived_mode: str = "active", *, limit: Optional[int] = None,
+                                 offset: int = 0) -> bytes:
+        """Authorize and hydrate in one snapshot, encode outside the store lock."""
+        uid = int(user["id"])
+        with self._encoders[uid % len(self._encoders)]:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN")
+                    current = self._get_user_locked(conn, uid)
+                    if (not current or not current["is_active"] or current["role"] != user["role"]
+                            or current["department_id"] != user["department_id"]):
+                        raise PermissionError("Права пользователя изменились, повторите вход")
+                    versions = dict(conn.execute("SELECT key,value FROM meta WHERE key IN (?,?)",
+                                                 ("task_view_revision", f"read_revision:{uid}")))
+                    revision = versions.get("task_view_revision")
+                    if revision is None or revision != self._task_json_cache_revision:
+                        self._task_json_cache.clear()
+                        self._task_json_cache_bytes = 0
+                        self._task_json_cache_revision = revision
+                    key = (uid, current["role"], current["department_id"], bool(only_mine), archived_mode,
+                           versions.get(f"read_revision:{uid}"), limit, offset)
+                    cached = self._task_json_cache.get(key)
+                    if cached is not None:
+                        self._cache_hits += 1
+                        self._task_json_cache.move_to_end(key)
+                        return cached
+                    self._cache_misses += 1
+                    data = self._list_tasks_for_user(conn, current, only_mine, archived_mode,
+                                                     limit=limit, offset=offset)
+                finally:
+                    conn.close()
+            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            with self._lock:
+                if (revision is not None and revision == self._task_json_cache_revision
+                        and len(body) <= TASK_JSON_CACHE_MAX_BYTES):
                     while self._task_json_cache and (
                             self._task_json_cache_bytes + len(body) > TASK_JSON_CACHE_MAX_BYTES
                             or len(self._task_json_cache) >= TASK_JSON_CACHE_MAX_ENTRIES):
@@ -1385,12 +1416,11 @@ class SQLiteTaskStore:
                         self._task_json_cache_bytes -= len(evicted)
                     self._task_json_cache[key] = body
                     self._task_json_cache_bytes += len(body)
-                return body
-            finally:
-                conn.close()
+            return body
 
     def _list_tasks_for_user(self, conn: sqlite3.Connection, user: Dict[str, Any],
-                             only_mine: bool, archived_mode: str) -> List[Dict[str, Any]]:
+                             only_mine: bool, archived_mode: str, *, limit: Optional[int] = None,
+                             offset: int = 0) -> List[Dict[str, Any]]:
         uid = int(user["id"])
         role = user["role"]
         dept_id = user.get("department_id")
@@ -1463,10 +1493,20 @@ class SQLiteTaskStore:
             sql += " WHERE " + " AND ".join(where_parts)
         sql += " " + order_sql
 
-        rows = conn.execute(sql, params).fetchall()
-        all_tasks = self._hydrate_tasks(conn, rows, for_user_id=uid)
+        cursor = conn.execute(sql, params)
+
+        def candidates():
+            # Never apply offset or limit before the final role and scope checks.
+            while True:
+                rows = cursor.fetchmany(min(limit, HYDRATE_BATCH_SIZE)) if limit else cursor.fetchall()
+                if not rows:
+                    return
+                yield from self._hydrate_tasks(conn, rows, for_user_id=uid)
+                if limit is None:
+                    return
+
         visible: List[Dict[str, Any]] = []
-        for t in all_tasks:
+        for t in candidates():
             if not self._can_view(user, t):
                 continue
             is_mine = (
@@ -1478,8 +1518,13 @@ class SQLiteTaskStore:
             )
             if only_mine and role == "employee" and not is_mine:
                 continue
+            if offset:
+                offset -= 1
+                continue
             t["is_mine"] = is_mine
             visible.append(t)
+            if limit is not None and len(visible) >= limit:
+                break
         return visible
 
     def create_task(self, user: Dict[str, Any], body: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:

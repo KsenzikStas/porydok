@@ -1727,6 +1727,31 @@ class Release72SafetyAndPerformanceTest(unittest.TestCase):
             finally:
                 bconn.close()
 
+    def test_admin_metrics_and_task_pages(self):
+        for token in (self.emp_a_tok, self.unit_tok):
+            self.assertEqual(_api(self.base, "GET", "/api/admin/metrics", token)[0], 403)
+        for query in ("limit=0", "limit=501", "limit=no", "limit=2&offset=-1", "offset=1"):
+            self.assertEqual(_api(self.base, "GET", "/api/tasks?" + query, self.admin_tok)[0], 400)
+        for n in range(3):
+            code, _ = _api(self.base, "POST", "/api/tasks", self.admin_tok,
+                           {"title": "Fixture %s" % n, "assignee_id": self.emp_a["id"]})
+            self.assertEqual(code, 200)
+        for token in (self.emp_a_tok, self.emp_b_tok, self.admin_tok):
+            code, full = _api(self.base, "GET", "/api/tasks", token)
+            self.assertEqual(code, 200)
+            for i in range(len(full) + 1):
+                code, page = _api(self.base, "GET", "/api/tasks?limit=1&offset=%s" % i, token)
+                self.assertEqual(code, 200)
+                self.assertEqual(page, full[i:i+1])
+        code, stats = _api(self.base, "GET", "/api/admin/metrics", self.admin_tok)
+        self.assertEqual(code, 200)
+        self.assertGreater(stats["samples"], 0)
+        self.assertGreater(stats["database"], 0)
+        self.assertFalse(stats["tls"])
+        self.assertTrue(stats["errors"])
+        self.assertNotIn(self.admin_tok, json.dumps(stats))
+        self.assertNotIn("Fixture", json.dumps(stats))
+
     def test_stage6_sse_coalescing_and_broken_subscriber_isolation(self) -> None:
         broker = self.httpd.broker
         # 1. Coalescing keeps every distinct event_info in order while merging redundant None syncs

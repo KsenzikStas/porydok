@@ -59,6 +59,7 @@ class WebBrowserTest(unittest.TestCase):
                         page.locator('.sidebar-footer-actions [data-action=logout]').click()
                         expect(page.locator('#loginForm')).to_be_visible(timeout=10000)
                         login('employee','fixture-employee-password')
+                        expect(page.locator('[data-nav=server]')).to_have_count(0)
                         expect(page.locator('tr[data-open-task="%s"]' % task_id)).to_be_visible()
                         expect(page.locator('tr[data-open-task="%s"]' % restricted['id'])).to_have_count(0)
                         page.locator('.sidebar-footer-actions [data-action=logout]').click()
@@ -324,11 +325,16 @@ class WebBrowserTest(unittest.TestCase):
                             set_theme(theme)
                             self.assertGreaterEqual(computed('#updFile', '::file-selector-button')['contrast'], 4.5)
 
+                        nav('server')
+                        expect(page.locator('#serverMetrics .server-grid .card')).to_have_count(6)
+                        check_pair('server', ['.server-grid .card', '.server-number'],
+                                   ['.server-number', '.server-grid .card-title', '.server-grid .card-subtitle'])
                         # Mobile uses a quick theme button without losing the current page.
                         nav('tasks')
                         page.locator('[data-set-view=cards]').click()
                         page.set_viewport_size({'width':390, 'height':844})
                         expect(page.locator('.theme-quick')).to_be_visible()
+                        expect(page.locator('#globalSearch')).to_be_visible()
                         for theme in ('light', 'dark'):
                             set_theme(theme, '.theme-quick')
                             expect(page.locator('.task-card').first).to_be_visible()

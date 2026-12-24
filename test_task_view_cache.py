@@ -54,6 +54,22 @@ class TaskViewCacheTest(unittest.TestCase):
         self.assertIn(self.task_a['id'], self.parsed(self.a, archived_mode='only'))
         self.assertIn(self.task_a['id'], self.parsed(self.a, archived_mode='all'))
 
+    def test_read_receipt_only_expires_the_readers_view(self):
+        tid = self.task_a['id']
+        self.store.add_question(self.admin, tid, 'Метрика')
+        before, other = self.get(self.a), self.get(self.b)
+        self.store.mark_task_read(self.a, tid)
+        after = self.get(self.a)
+        self.assertIsNot(before, after)
+        self.assertIs(other, self.get(self.b))
+        self.store.mark_task_read(self.a, tid)
+        self.assertIs(after, self.get(self.a))
+        self.assertEqual(self.parsed(self.a)[tid]['unread_count'], 0)
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("DELETE FROM task_message_reads WHERE user_id=?", (self.a['id'],))
+        self.assertEqual(self.parsed(self.a)[tid]['unread_count'], 1)
+        self.assertIs(other, self.get(self.b))
+
     def test_messages_reads_attachments_coassignees_and_user_name(self):
         task_id = self.task_a['id']
         self.store.add_question(self.admin, task_id, 'Сообщение')

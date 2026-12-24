@@ -1016,6 +1016,20 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent-solid);
 /* ==========================================================================
    Task Cards View
    ========================================================================== */
+.server-tools, .server-strip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  margin-bottom: 16px;
+}
+.server-strip { font-size: 13px; color: var(--text-secondary); }
+#serverMetrics .card .server-strip { margin: 14px 0 0; }
+.server-grid {
+  display: grid; gap: 14px; margin-bottom: 18px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+}
+.server-number {
+  margin: 10px 0 4px; font-size: 26px; font-weight: 650;
+  letter-spacing: -.025em; color: var(--text-primary);
+}
 .task-pager {
   display: flex;
   gap: 8px;
