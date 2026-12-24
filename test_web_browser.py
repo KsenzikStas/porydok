@@ -114,7 +114,8 @@ class WebBrowserTest(unittest.TestCase):
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch(headless=True)
                     try:
-                        page = browser.new_page(viewport={'width': 1440, 'height': 900}, color_scheme='light', reduced_motion='reduce')
+                        context = browser.new_context(viewport={'width': 1440, 'height': 900}, color_scheme='light', reduced_motion='reduce')
+                        page = context.new_page()
                         page_errors = []
                         page.on('pageerror', lambda error: page_errors.append(str(error)))
 
