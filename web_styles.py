@@ -1477,7 +1477,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent-solid);
 @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  /* Giving every element a nonzero duration activates the default
+     transition-property: all, even on body/root. Disable transitions outright. */
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition: none !important; }
 }
 
 /* ==========================================================================

@@ -158,7 +158,18 @@ class WebBrowserTest(unittest.TestCase):
                                 else:
                                     other_page.locator('.sidebar-footer-actions [data-action=toggle-theme]').click()
                             expect(page.locator('html')).to_have_attribute('data-theme', theme, timeout=10000)
-                            self.assertEqual(page.locator('html').evaluate('(el)=>getComputedStyle(el).colorScheme'), theme)
+                            # Observe the actual paint styles (not merely the attribute).
+                            # This also waits for CSS inheritance/style invalidation to settle.
+                            page.wait_for_function("""theme => {
+                              const root = getComputedStyle(document.documentElement);
+                              const body = getComputedStyle(document.body);
+                              const rgb = hex => 'rgb(' + hex.slice(1).match(/.{2}/g).map(x => parseInt(x, 16)).join(', ') + ')';
+                              const expected = theme === 'dark' ? ['#0f141e', '#f1f5fb'] : ['#f4f6fb', '#17263c'];
+                              return root.colorScheme === theme &&
+                                root.getPropertyValue('--bg-app').trim() === expected[0] &&
+                                root.getPropertyValue('--text-primary').trim() === expected[1] &&
+                                body.backgroundColor === rgb(expected[0]) && body.color === rgb(expected[1]);
+                            }""", arg=theme, timeout=10000)
                             self.assertEqual(page.evaluate("localStorage.getItem('tw_theme')"), theme)
 
                         def screenshot(label, theme, full_page=False):
@@ -255,8 +266,8 @@ class WebBrowserTest(unittest.TestCase):
                         expect(page.locator('#drawerTitle')).to_have_text(reviewing['title'])
                         page.locator('#commentInput').fill('Черновик комментария')
                         page.locator('#drawerCompletionRef').fill('Черновик реквизита')
-                        drawer_styles = check_pair('drawer', ['.drawer', '.drawer-backdrop', '.meta-grid', '.comment-item.manager', '#commentInput', '#drawerCompletionRef', '.btn-success-soft', '.btn-danger-soft'],
-                            ['.comment-author', '.comment-time', '.comment-text', '#commentInput', '#drawerCompletionRef', '.btn-success-soft', '.btn-danger-soft'], via=second, hover_selectors=['.btn-success-soft', '.btn-danger-soft'])
+                        drawer_styles = check_pair('drawer', ['.drawer', '.drawer-backdrop', '.meta-grid', '.comment-item.manager', '#commentInput', '#drawerCompletionRef', '.drawer .btn-success-soft', '.drawer .btn-danger-soft'],
+                            ['.comment-author', '.comment-time', '.comment-text', '#commentInput', '#drawerCompletionRef', '.drawer .btn-success-soft', '.drawer .btn-danger-soft'], via=second, hover_selectors=['.drawer .btn-success-soft', '.drawer .btn-danger-soft'])
                         expect(page.locator('#commentInput')).to_have_value('Черновик комментария')
                         expect(page.locator('#drawerCompletionRef')).to_have_value('Черновик реквизита')
                         self.assertNotEqual(drawer_styles['light']['.drawer-backdrop']['bg'], drawer_styles['dark']['.drawer-backdrop']['bg'])
