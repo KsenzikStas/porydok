@@ -26,7 +26,7 @@ DisableDirPage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=dist\setup
-OutputBaseFilename=Poryadok{#Role}Setup-{#Ver}-r2
+OutputBaseFilename=Poryadok{#Role}Setup-{#Ver}-r3
 SetupIconFile=widget.ico
 UninstallDisplayIcon={app}\{#Bin}
 WizardStyle=modern
@@ -314,6 +314,21 @@ begin
   Result := True;
 end;
 
+// Attachments end with "_" and a full UUID (since r3) or its first 6 digits (older ones).
+function UuidSuffix(S: String): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  if Length(S) < 38 then Exit;
+  S := Copy(S, Length(S) - 36, 37);
+  if S[1] <> '_' then Exit;
+  for I := 2 to 37 do
+    if (I = 10) or (I = 15) or (I = 20) or (I = 25) then begin
+      if S[I] <> '-' then Exit;
+    end else if Pos(Copy(S, I, 1), '0123456789abcdef') = 0 then Exit;
+  Result := True;
+end;
+
 function OwnedFile(Kind, Name: String): Boolean;
 var Stem, Ext: String;
 begin
@@ -324,7 +339,7 @@ begin
   Ext := ExtractFileExt(Name);
   Result := False;
   if Kind = 'server_uploads' then
-    Result := HexSuffix(Stem, 6)
+    Result := HexSuffix(Stem, 6) or UuidSuffix(Stem)
   else if Kind = 'server_backups' then
     Result := (Ext = '.zip') and (Copy(Stem, 1, 17) = 'pre_plan_replace_') and
               (Length(Stem) = 25) and HexSuffix(Stem, 8)
