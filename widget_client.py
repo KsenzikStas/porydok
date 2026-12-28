@@ -857,6 +857,9 @@ def reconstruct_sse_tasks(previous: Optional[List[Dict[str, Any]]], payload: Dic
     return [tasks[key] for key in order]
 
 
+SESSION_EXPIRED_TEXT = "Сессия истекла — войдите снова"
+
+
 class SSEWorker(threading.Thread):
     """Фоновый поток для мгновенного получения задач и вопросов по SSE."""
     def __init__(self, server_url: str, session_token: str, user_login: str, only_mine: bool, out_queue: queue.Queue):
@@ -916,7 +919,7 @@ class SSEWorker(threading.Thread):
                     self.out_queue.put(("status", False, "Связь прервана — переподключение..."))
             except HTTPError as err:
                 if err.code == 401:
-                    self.out_queue.put(("status", False, "Сессия истекла — войдите снова"))
+                    self.out_queue.put(("status", False, SESSION_EXPIRED_TEXT))
                     break  # Only a new login can replace the invalid token.
                 else:
                     self.out_queue.put(("status", False, f"Ошибка доступа ({err.code})"))
@@ -3430,6 +3433,8 @@ class DesktopTaskWidget:
                 self._net_state = "online" if item[1] else "offline"
                 self.net_dot.configure(fg=self.pal[self._net_state])
                 self.status_lbl.configure(text=safe_tk_text(item[2]))
+                if item[2] == SESSION_EXPIRED_TEXT:  # A hidden window would otherwise just stop updating.
+                    self._send_notification("Порядок: требуется вход", "Сессия истекла. Войдите снова, чтобы получать поручения.")
             else:
                 latest = item[1]
                 latest.setdefault("workflow",False)
@@ -4888,7 +4893,8 @@ class DesktopTaskWidget:
             payload = all_choices.get(var.get())
             win.destroy()
             if payload is not None:
-                self._request(task["id"], "PATCH", f"/api/tasks/{task['id']}", json_body=payload)
+                self._request(task["id"], "PATCH", f"/api/tasks/{task['id']}",
+                              json_body=dict(payload, expected={"assignee_id": task.get("assignee_id")}))
 
         tk.Button(wrap, text="Сохранить", bg=self.accent, fg=self.ink, relief="flat",
                   font=FONT_SMALL_BOLD, padx=12, pady=6, command=apply, cursor="hand2").pack(side="right")

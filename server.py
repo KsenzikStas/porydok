@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 from collections import deque
 import datetime
+import functools
 import hashlib
 import html
 import io
@@ -67,20 +68,29 @@ REQUEST_TIMEOUT_SECONDS = 30
 MAX_CONNECTIONS = 256
 MAX_SSE_CONNECTIONS = 192
 LOGIN_WINDOW_SECONDS = 300
-LOGIN_ACCOUNT_LIMIT = 10
+LOGIN_ACCOUNT_LIMIT = 10  # failures per account from one address
 LOGIN_IP_LIMIT = 120
+LOGIN_ACCOUNT_TOTAL_LIMIT = 300  # per account from all addresses; above LOGIN_IP_LIMIT, so one address cannot lock out others
+SSE_TOUCH_SECONDS = 300
 
 
 def load_server_config(path: str = CONFIG_FILE) -> Dict[str, Any]:
     cfg = dict(DEFAULT_SERVER_CONFIG)
     if os.path.exists(path):
+        # Never fall back to defaults silently: the server would start on another address, without TLS.
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
-            if isinstance(loaded, dict):
-                cfg.update({k: v for k, v in loaded.items() if k in DEFAULT_SERVER_CONFIG})
-        except (OSError, json.JSONDecodeError):
-            pass
+        except OSError as exc:
+            raise ValueError(f"Не удалось прочитать файл настроек {path}: {exc}") from exc
+        except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError
+            raise ValueError(
+                f"Файл настроек {path} повреждён: {exc}. Проверьте запятые, кавычки и кодировку UTF-8; "
+                "в путях Windows пишите \\\\ или / вместо одиночной \\."
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Файл настроек {path} должен содержать JSON-объект {{...}}")
+        cfg.update({k: v for k, v in loaded.items() if k in DEFAULT_SERVER_CONFIG})
     else:
         try:
             with open(path, "w", encoding="utf-8") as f:
@@ -196,6 +206,40 @@ def _find_earliest_explicit_date(
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     _pos, _prio, kind, m = candidates[0]
+    if len(candidates) > 1:
+        _pos2, _prio2, end_kind, end_m = candidates[1]
+        if _PERIOD_JOINER.fullmatch(segment[m.end():end_m.start()]):
+            # A period («с X по Y», «X – Y»): the deadline is its last day.
+            end_iso, end_warnings = _resolve_explicit_date(end_kind, end_m, raw_label, plan_year, plan_month, period_known)
+            end = datetime.date.fromisoformat(end_iso)
+            start_has_year = kind in ("iso", "dmy_num") or (kind == "dmy_ru" and m.group(3))
+            if start_has_year:
+                start_iso, _ = _resolve_explicit_date(kind, m, raw_label, plan_year, plan_month, period_known)
+                if start_iso > end_iso:
+                    raise ValueError(f"В сроке «{raw_label}» окончание раньше начала")
+            else:
+                start_month = MONTH_MAP[m.group(2)] if kind == "dmy_ru" else int(m.group(2))
+                start_day = int(m.group(1))
+                start_year = end.year - 1 if (start_month, start_day) > (end.month, end.day) else end.year
+                try:
+                    datetime.date(start_year, start_month, start_day)
+                except ValueError as exc:
+                    raise ValueError(f"Некорректная календарная дата в сроке «{raw_label}»") from exc
+            return end_iso, end_warnings
+    return _resolve_explicit_date(kind, m, raw_label, plan_year, plan_month, period_known)
+
+
+_PERIOD_JOINER = re.compile(r"\s*(?:г\.|г|года)?\s*(?:[-–—]|по|до)\s*")
+
+
+def _resolve_explicit_date(
+    kind: str,
+    m: "re.Match",
+    raw_label: str,
+    plan_year: Optional[int],
+    plan_month: Optional[int],
+    period_known: bool,
+) -> Tuple[str, List[str]]:
     warnings: List[str] = []
 
     if kind == "iso":
@@ -396,6 +440,17 @@ def extract_assignees_from_text(raw: str) -> List[str]:
     return result
 
 
+_DONE_WITH_REF = re.compile(
+    r"^(?:выполнено|исполнено|готово|завершено)(?![а-яё])\s*[.,:;(\-–—]*\s*((?:по\s+|согласно\s+)?(?:"
+    r"(?:акт|дел[оау]|приказ|протокол|исх|вх|письм|рапорт|отч[её]т|справк|докладн|служебн|запис|распоряж|договор|накладн)[^\d]{0,40}\d"
+    r"|(?:№|n)\s*\d|\d{1,2}[./]\d{1,2}(?!\d)|\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}\s+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)"
+    r").*)$",
+    re.IGNORECASE,
+)
+_DONE_NEGATION = re.compile(r"(?<![а-яё])(?:не|нет|без|кроме|осталось|частично|частями|проект|готовится)(?![а-яё])|%", re.IGNORECASE)
+
+
 def classify_docx_status(status_mark: str) -> Dict[str, Any]:
     """Stage 2.4: Явное распознавание колонки 'Отметка об исполнении'.
 
@@ -456,7 +511,10 @@ def classify_docx_status(status_mark: str) -> Dict[str, Any]:
             "status_raw": clean,
             "warning": "",
         }
-    m_done_ref = re.match(r"^(?:выполнено|исполнено|готово|завершено)\s*[,:;(\-]?\s*(.+)$", clean, flags=re.IGNORECASE)
+    # Only «выполнено + реквизит» closes a task. «Выполнено частично», «готово к проверке» etc. do not.
+    m_done_ref = _DONE_WITH_REF.match(clean)
+    if m_done_ref and _DONE_NEGATION.search(m_done_ref.group(1)):
+        m_done_ref = None
     if m_done_ref:
         ref_tail = m_done_ref.group(1).rstrip(")").strip()[:300]
         return {
@@ -933,7 +991,7 @@ class TaskHTTPServer(ThreadingHTTPServer):
         self._connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._sse_connections = threading.BoundedSemaphore(MAX_SSE_CONNECTIONS)
         self._login_lock = threading.Lock()
-        self._login_attempts: Dict[Tuple[str, str], List[float]] = {}
+        self._login_attempts: Dict[Tuple[str, ...], List[float]] = {}
         super().__init__(server_address, TaskRequestHandler)
         self.broker = EventBroker(store)
 
@@ -961,6 +1019,19 @@ class TaskHTTPServer(ThreadingHTTPServer):
                       database=size(self.store.db_path), wal=size(str(self.store.db_path) + "-wal"))
         return result
 
+    @staticmethod
+    def _login_keys(login: str, ip: str) -> Tuple[Tuple[str, ...], ...]:
+        account = normalize_text(login[:256])
+        return ("account", account, ip), ("account", account), ("ip", ip)
+
+    def login_succeeded(self, login: str, ip: str) -> None:
+        """Give back the attempt reserved by allow_login: only failures count towards the limits."""
+        with self._login_lock:
+            for key in self._login_keys(login, ip):
+                times = self._login_attempts.get(key)
+                if times:
+                    times.pop()
+
     def allow_login(self, login: str, ip: str) -> bool:
         now = time.monotonic()
         with self._login_lock:
@@ -971,8 +1042,9 @@ class TaskHTTPServer(ThreadingHTTPServer):
                     self._login_attempts[key] = fresh
                 else:
                     del self._login_attempts[key]
-            keys = (("account", normalize_text(login[:256])), ("ip", ip))
-            if any(len(self._login_attempts.get(k, [])) >= limit for k, limit in zip(keys, (LOGIN_ACCOUNT_LIMIT, LOGIN_IP_LIMIT))):
+            keys = self._login_keys(login, ip)
+            limits = (LOGIN_ACCOUNT_LIMIT, LOGIN_ACCOUNT_TOTAL_LIMIT, LOGIN_IP_LIMIT)
+            if any(len(self._login_attempts.get(k, [])) >= limit for k, limit in zip(keys, limits)):
                 return False
             # Bound memory even under many distinct bogus logins.
             if len(self._login_attempts) >= 10000 and any(k not in self._login_attempts for k in keys):
@@ -1019,6 +1091,23 @@ class TaskHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+def _json_on_crash(method):
+    """An unexpected error must reach the client as a JSON 500, not as a dropped connection."""
+    @functools.wraps(method)
+    def wrapper(self):
+        self._response_started = False
+        try:
+            method(self)
+        except (ConnectionError, socket.timeout):
+            raise  # The client is gone; BaseHTTPRequestHandler closes the connection.
+        except Exception:
+            traceback.print_exc()
+            self.close_connection = True
+            if not self._response_started:
+                self._send_json(500, {"detail": "Внутренняя ошибка сервера. Подробности — в окне сервера."})
+    return wrapper
+
+
 class TaskRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: TaskHTTPServer  # type: ignore[assignment]
@@ -1038,6 +1127,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def send_response(self, code, message=None):
+        self._response_started = True
         with self.server._stats_lock:
             self.server._responses += 1
             if code >= 400:
@@ -1195,6 +1285,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 return None
         return user
 
+    @_json_on_crash
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -1439,6 +1530,10 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         token = self._extract_token()
+        # The desktop client only listens, so its open stream counts as activity (up to the 12-hour maximum).
+        # A browser tab authenticates by cookie and keeps the idle timeout.
+        desktop = self.headers.get("Authorization", "").lower().startswith("bearer ")
+        touched = time.monotonic()
         sub_id, q = self.server.broker.subscribe(user, only_mine)
         try:
             if not self.server.store.get_user_by_token(token, touch=False):
@@ -1452,16 +1547,20 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             while True:
                 try:
                     payload = q.get(timeout=15)
-                    if not self.server.store.get_user_by_token(token, touch=False):
-                        break
+                except queue.Empty:
+                    payload = None
+                touch = desktop and time.monotonic() - touched >= SSE_TOUCH_SECONDS
+                if not self.server.store.get_user_by_token(token, touch=touch):
+                    break
+                if touch:
+                    touched = time.monotonic()
+                if payload is None:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                else:
                     self._write_sse(sse_delta(previous, payload) if supports_delta else payload)
                     if supports_delta:
                         previous = payload["tasks"]
-                except queue.Empty:
-                    if not self.server.store.get_user_by_token(token, touch=False):
-                        break
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
         finally:
@@ -1473,6 +1572,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(line.encode("utf-8"))
         self.wfile.flush()
 
+    @_json_on_crash
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -1497,6 +1597,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             if not auth_res:
                 self._send_json(401, {"detail": "Неверный логин или пароль"})
                 return
+            self.server.login_succeeded(login, self.client_address[0])
             token, user = auth_res
             response = {
                 "user": user,
@@ -1530,6 +1631,30 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
 
         user = self._require_user(qs)
         if not user:
+            return
+
+        if path == "/api/me/password":
+            try:
+                body = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"detail": str(exc)})
+                return
+            ip = self.client_address[0]
+            if not self.server.allow_login(user["login"], ip):
+                self._send_json(429, {"detail": "Слишком много попыток. Повторите через 5 минут"})
+                return
+            try:
+                changed = self.server.store.change_own_password(
+                    user["id"], str(body.get("old_password") or ""), str(body.get("new_password") or ""), self._extract_token(qs))
+            except ValueError as exc:  # The new password is unsuitable; this was not a guess.
+                self.server.login_succeeded(user["login"], ip)
+                self._send_json(400, {"detail": str(exc)})
+                return
+            if not changed:
+                self._send_json(403, {"detail": "Текущий пароль указан неверно"})
+                return
+            self.server.login_succeeded(user["login"], ip)
+            self._send_json(200, {"ok": True})
             return
 
         if path == "/api/departments":
@@ -1699,6 +1824,9 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 return
             except ConflictError as exc:
                 self._send_json(409, {"detail": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(400, {"detail": str(exc)})
                 return
             stats["warnings"] = doc["warnings"]
             stats["period"] = doc["period"]
@@ -1882,6 +2010,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"detail": "Маршрут не найден"})
 
+    @_json_on_crash
     def do_PATCH(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
@@ -1949,6 +2078,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
                 body.get("action"),
                 body.get("reason") or "",
                 body.get("new_date") or "",
+                expected=body["expected"] if isinstance(body.get("expected"), dict) else None,
             )
         except PermissionError as exc:
             self._send_json(403, {"detail": str(exc)})
@@ -1969,6 +2099,7 @@ class TaskRequestHandler(BaseHTTPRequestHandler):
             self.server.broker.broadcast(event_info=event_info)
         self._send_json(200, updated)
 
+    @_json_on_crash
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)

@@ -36,6 +36,8 @@ MESSAGE_COOLDOWN_SEC = 3.0
 HYDRATE_BATCH_SIZE = 450
 TASK_JSON_CACHE_MAX_BYTES = 16 * 1024 * 1024
 TASK_JSON_CACHE_MAX_ENTRIES = 32
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 1024
 SESSION_IDLE_SECONDS = 30 * 60
 SESSION_MAX_SECONDS = 12 * 60 * 60
 REMEMBER_IDLE_SECONDS = 7 * 24 * 60 * 60
@@ -120,6 +122,13 @@ def normalize_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def check_new_password(password: str) -> None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"Пароль должен содержать не менее {MIN_PASSWORD_LENGTH} символов")
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Пароль должен содержать не более {MAX_PASSWORD_LENGTH} символов")
+
+
 def hash_password(password: str, salt: Optional[str] = None) -> str:
     if not password:
         raise ValueError("Пароль не может быть пустым")
@@ -186,6 +195,8 @@ class SQLiteTaskStore:
         self._lock = threading.RLock()
         self._task_json_cache = OrderedDict()  # key: user identity + permissions + filters
         self._task_json_cache_revision = None
+        self._shared_tasks: Dict[str, Dict[str, Any]] = {}  # hydrated tasks of one data revision, for all users
+        self._shared_tasks_revision = None
         self._cache_hits = self._cache_misses = 0
         # Bound concurrent encodes and avoid duplicate work for the same account.
         self._encoders = [threading.Lock() for _ in range(2)]
@@ -447,6 +458,7 @@ class SQLiteTaskStore:
                 if not pwd:
                     generated = secrets.token_urlsafe(10)
                     pwd = generated
+                check_new_password(pwd)
                 conn.execute(
                     """INSERT INTO users
                        (login, login_norm, full_name, full_name_norm, password_hash, role, department_id, is_active, created_at)
@@ -626,6 +638,19 @@ class SQLiteTaskStore:
             finally:
                 conn.close()
 
+    @staticmethod
+    def _existing_department_id(conn: sqlite3.Connection, raw: Any, message: str = "Отдел не найден") -> Optional[int]:
+        """Normalize a department id from a request; an unknown one is an error, not a duplicate-name failure."""
+        if raw in (None, "", 0, "0"):
+            return None
+        try:
+            dept_id = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(message) from exc
+        if not conn.execute("SELECT 1 FROM departments WHERE id = ?", (dept_id,)).fetchone():
+            raise ValueError(message)
+        return dept_id
+
     def create_department(self, name: str, parent_id: Optional[int] = None) -> Dict[str, Any]:
         clean = name.strip()
         if not clean:
@@ -633,6 +658,7 @@ class SQLiteTaskStore:
         with self._lock:
             conn = self._connect()
             try:
+                parent_id = self._existing_department_id(conn, parent_id, "Вышестоящее подразделение не найдено")
                 cur = conn.execute(
                     "INSERT INTO departments(name, parent_id, created_at) VALUES (?, ?, ?)",
                     (clean, parent_id, _now_iso()),
@@ -707,7 +733,14 @@ class SQLiteTaskStore:
                 old_parent = row["parent_id"]
                 conn.execute("UPDATE departments SET parent_id = ? WHERE parent_id = ?", (old_parent, dept_id))
                 conn.execute("UPDATE users SET department_id = NULL WHERE department_id = ?", (dept_id,))
-                conn.execute("UPDATE tasks SET department_id = NULL WHERE department_id = ?", (dept_id,))
+                # A department-wide task must not become visible to everybody once its department is gone:
+                # hand it back to the managers for a new assignment.
+                conn.execute(
+                    """UPDATE tasks SET department_id = NULL,
+                           needs_binding = CASE WHEN is_personal = 0 AND assignee_id IS NULL THEN 1 ELSE needs_binding END
+                       WHERE department_id = ?""",
+                    (dept_id,),
+                )
                 conn.execute("DELETE FROM departments WHERE id = ?", (dept_id,))
                 conn.commit()
                 return True
@@ -793,10 +826,12 @@ class SQLiteTaskStore:
             raise ValueError("Логин не может быть пустым")
         if role not in ROLES:
             raise ValueError(f"Недопустимая роль: {role}")
+        check_new_password(password)
         pwd_hash = hash_password(password)
         with self._lock:
             conn = self._connect()
             try:
+                department_id = self._existing_department_id(conn, department_id)
                 cur = conn.execute(
                     """INSERT INTO users
                        (login, login_norm, full_name, full_name_norm, password_hash, role, department_id, is_active, created_at)
@@ -869,11 +904,12 @@ class SQLiteTaskStore:
                     params.append(updates["role"])
                 if "department_id" in updates:
                     fields.append("department_id = ?")
-                    params.append(updates["department_id"])
+                    params.append(self._existing_department_id(conn, updates["department_id"]))
                 if "is_active" in updates:
                     fields.append("is_active = ?")
                     params.append(1 if updates["is_active"] else 0)
-                if "password" in updates and str(updates["password"]):
+                if updates.get("password"):
+                    check_new_password(str(updates["password"]))
                     fields.append("password_hash = ?")
                     params.append(hash_password(str(updates["password"])))
                 if fields:
@@ -945,7 +981,7 @@ class SQLiteTaskStore:
 
     def authenticate(self, login: str, password: str, remember: bool = False) -> Optional[Tuple[str, Dict[str, Any]]]:
         norm = normalize_text(login)
-        if not norm or not password or len(login) > 256 or len(password) > 1024:
+        if not norm or not password or len(login) > 256 or len(password) > MAX_PASSWORD_LENGTH:
             return None
         # Do not keep the database lock during the expensive password check.
         with self._lock:
@@ -1007,6 +1043,35 @@ class SQLiteTaskStore:
                     conn.execute("UPDATE sessions SET last_seen_at = ? WHERE token = ?", (_now_iso(), digest))
                     conn.commit()
                 return self._public_user(row)
+            finally:
+                conn.close()
+
+    def change_own_password(self, user_id: int, old_password: str, new_password: str, token: str) -> bool:
+        """Change the user's own password; every other session of the user ends. False: wrong current password."""
+        check_new_password(new_password)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT password_hash FROM users WHERE id = ? AND is_active = 1", (user_id,)).fetchone()
+            finally:
+                conn.close()
+        # As in authenticate(): no database lock during the expensive password checks.
+        if not row or len(old_password) > MAX_PASSWORD_LENGTH or not verify_password(old_password, row["password_hash"]):
+            return False
+        if old_password == new_password:
+            raise ValueError("Новый пароль совпадает с текущим")
+        new_hash = hash_password(new_password)
+        with self._lock:
+            conn = self._connect()
+            try:
+                changed = conn.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ? AND is_active = 1 AND password_hash = ?",
+                    (new_hash, user_id, row["password_hash"]),
+                ).rowcount
+                if changed:
+                    conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (user_id, self._session_hash(token)))
+                conn.commit()
+                return bool(changed)
             finally:
                 conn.close()
 
@@ -1086,6 +1151,8 @@ class SQLiteTaskStore:
             if task["department_id"] is not None and task["department_id"] == user["department_id"]:
                 return True
             if task["assignee_id"] == user["id"] or task["created_by_id"] == user["id"]:
+                return True
+            if user["id"] in task.get("coassignee_ids", ()):
                 return True
             if self._is_shared_task(task) and task["department_id"] is None:
                 return True
@@ -1315,6 +1382,37 @@ class SQLiteTaskStore:
             result.append(d)
         return result
 
+    def _shared_task_copies(self, conn: sqlite3.Connection, where_sql: str, params: List[Any],
+                            uid: int) -> List[Dict[str, Any]]:
+        """Tasks selected for one user; all but unread_count comes from the store shared between users.
+
+        Call with self._lock held. The copies are shallow: nested lists (questions, attachments,
+        coassignees) are shared, so treat them as read-only.
+        """
+        if not conn.in_transaction:
+            conn.execute("BEGIN")  # The revision and the rows must come from one snapshot.
+        row = conn.execute("SELECT value FROM meta WHERE key = 'task_view_revision'").fetchone()
+        revision = row[0] if row else None
+        if revision is None or revision != self._shared_tasks_revision:
+            self._shared_tasks = {}
+            self._shared_tasks_revision = revision
+        shared = self._shared_tasks
+        ids = [r[0] for r in conn.execute("SELECT id FROM tasks" + where_sql, params)]
+        missing = [tid for tid in ids if tid not in shared]
+        for start in range(0, len(missing), HYDRATE_BATCH_SIZE):
+            chunk = missing[start : start + HYDRATE_BATCH_SIZE]
+            rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+            for task in self._hydrate_tasks(conn, rows):
+                shared[task["id"]] = task
+        unread = dict(conn.execute(
+            """SELECT m.task_id, COUNT(*) FROM task_messages m
+               LEFT JOIN task_message_reads r ON r.task_id = m.task_id AND r.user_id = ?
+               WHERE m.seq > COALESCE(r.last_read_seq, 0) AND m.author_id IS NOT ?
+               GROUP BY m.task_id""",
+            (uid, uid),
+        ).fetchall())
+        return [dict(shared[tid], unread_count=unread.get(tid, 0)) for tid in ids]
+
     def _get_task_locked(self, conn: sqlite3.Connection, task_id: str) -> Optional[Dict[str, Any]]:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not row:
@@ -1449,20 +1547,22 @@ class SQLiteTaskStore:
                             department_id = ?
                             OR assignee_id = ?
                             OR created_by_id = ?
+                            OR id IN (SELECT task_id FROM task_coassignees WHERE user_id = ?)
                             OR (department_id IS NULL AND assignee_id IS NULL AND needs_binding = 0)
                         )))"""
                 )
-                params.extend([uid, dept_id, uid, uid])
+                params.extend([uid, dept_id, uid, uid, uid])
             else:
                 where_parts.append(
                     """((is_personal = 1 AND owner_id = ?)
                         OR (is_personal = 0 AND (
                             assignee_id = ?
                             OR created_by_id = ?
+                            OR id IN (SELECT task_id FROM task_coassignees WHERE user_id = ?)
                             OR (department_id IS NULL AND assignee_id IS NULL AND needs_binding = 0)
                         )))"""
                 )
-                params.extend([uid, uid, uid])
+                params.extend([uid, uid, uid, uid])
         else:
             # employee
             if dept_id is not None:
@@ -1488,14 +1588,15 @@ class SQLiteTaskStore:
                 )
                 params.extend([uid, uid, uid, uid, uid])
 
-        sql = "SELECT * FROM tasks"
-        if where_parts:
-            sql += " WHERE " + " AND ".join(where_parts)
-        sql += " " + order_sql
-
-        cursor = conn.execute(sql, params)
+        where_sql = (" WHERE " + " AND ".join(where_parts) if where_parts else "") + " " + order_sql
+        # A full active list goes to every connected user after each change: build each task once.
+        share = limit is None and archived_mode == "active"
+        cursor = None if share else conn.execute("SELECT * FROM tasks" + where_sql, params)
 
         def candidates():
+            if share:
+                yield from self._shared_task_copies(conn, where_sql, params, uid)
+                return
             # Never apply offset or limit before the final role and scope checks.
             while True:
                 rows = cursor.fetchmany(min(limit, HYDRATE_BATCH_SIZE)) if limit else cursor.fetchall()
@@ -1572,7 +1673,7 @@ class SQLiteTaskStore:
                         matched, ambiguous = self._match_user_by_text(conn, assignee_txt)
                         if matched:
                             target_user = matched
-                        elif ambiguous:
+                        elif ambiguous or not self._is_shared_assignee_text(assignee_txt):
                             needs_binding = 1
                     elif user["role"] == "employee":
                         target_user = user
@@ -2102,6 +2203,9 @@ class SQLiteTaskStore:
         if "completion_ref" in patch and patch["completion_ref"] is not None:
             fields.append("completion_ref = ?")
             params.append(str(patch["completion_ref"]).strip()[:300])
+        new_assignee_id = task["assignee_id"]
+        new_shared_dept_id = task["department_id"]
+        assigned_role = ""
         shared_scope_raw = str(patch.get("shared_scope") or "").strip().lower()
         if shared_scope_raw and not task["is_personal"]:
             shared_label, shared_dept_id = self._resolve_shared_target(
@@ -2113,6 +2217,7 @@ class SQLiteTaskStore:
             )
             fields.extend(["assignee_id = NULL", "assignee = ?", "department_id = ?", "needs_binding = 0"])
             params.extend([shared_label, shared_dept_id])
+            new_assignee_id, new_shared_dept_id = None, shared_dept_id
         elif "assignee_id" in patch and not task["is_personal"]:
             aid = patch["assignee_id"]
             if user["role"] == "employee":
@@ -2120,7 +2225,11 @@ class SQLiteTaskStore:
                     raise PermissionError("Сотрудник может назначать задачи только себе")
                 aid = user["id"]  # UI's default assignee means self for employees.
             if aid is None:
-                fields.extend(["assignee_id = NULL", "needs_binding = 0"])
+                # The old name stays as text, so the task needs a new executor. A task without an
+                # executor keeps its "needs binding" mark: the edit form always sent null for it.
+                if task["assignee_id"] is not None:
+                    fields.extend(["assignee_id = NULL", "needs_binding = 1"])
+                    new_assignee_id = None
             else:
                 target = self._get_user_locked(conn, int(aid))
                 if not target or not target["is_active"]:
@@ -2129,6 +2238,7 @@ class SQLiteTaskStore:
                     raise PermissionError("Начальник отдела может переназначать задачи только сотрудникам своего отдела")
                 fields.extend(["assignee_id = ?", "assignee = ?", "department_id = ?", "needs_binding = 0"])
                 params.extend([target["id"], target["full_name"], target["department_id"]])
+                new_assignee_id, assigned_role = target["id"], target["role"]
         elif "assignee" in patch and patch["assignee"] is not None and not task["is_personal"]:
             label = str(patch["assignee"]).strip()
             if user["role"] == "employee":
@@ -2139,6 +2249,21 @@ class SQLiteTaskStore:
             else:
                 fields.append("assignee = ?")
                 params.append(label)
+
+        # Binding an unrecognized name to a user is not a hand-over: imported progress stays.
+        unbound = task["needs_binding"] and task["assignee_id"] is None
+        handed_over = new_assignee_id != task["assignee_id"] or new_shared_dept_id != task["department_id"]
+        if handed_over and not unbound:
+            if task["done"]:
+                raise ValueError("Задача уже выполнена. Чтобы сменить исполнителя, сначала верните её в работу.")
+            # The new executor starts afresh, under the same review rules as a new task (see create_task).
+            direct = user["role"] == "unit_head" and assigned_role == "employee"
+            fields.extend([
+                "in_progress = 0", "review = 0", "review_stage = ''", "returned = 0", "accepted = 0", "accepted_by_id = NULL",
+                "requested_date = ''", "requested_date_reason = ''", "requested_date_by_id = NULL", "requested_date_by_name = ''",
+                "direct_from_unit_head = ?", "reviewer_id = ?",
+            ])
+            params.extend([int(direct), user["id"] if direct else None])
 
         old_assignee_id = task.get("assignee_id")
         old_co_ids = set(task.get("coassignee_ids") or ())
@@ -2160,7 +2285,8 @@ class SQLiteTaskStore:
             self._set_coassignees_locked(conn, user, task_id, patch["coassignee_ids"], lead_id, task["department_id"])
         mutated = bool(fields or "coassignee_ids" in patch)
         if mutated:
-            self._record_history(conn, task_id, user, "edited", from_state, from_state, ", ".join(patch.keys()))
+            to_state = self._state_label(self._get_task_locked(conn, task_id) or task)
+            self._record_history(conn, task_id, user, "edited", from_state, to_state, ", ".join(patch.keys()))
         updated = self._get_task_locked(conn, task_id)
         assert updated is not None
         edit_notify: Optional[Dict[str, Any]] = None
@@ -2182,6 +2308,29 @@ class SQLiteTaskStore:
                 )
         return updated, edit_notify, mutated
 
+    @staticmethod
+    def _check_expected(task: Dict[str, Any], expected: Dict[str, Any]) -> None:
+        labels = {
+            "title": "название", "date": "срок", "project": "проект", "tag": "тег",
+            "assignee_id": "исполнитель", "department_id": "отдел", "coassignee_ids": "соисполнители",
+        }
+        changed = []
+        for key, label in labels.items():
+            if key not in expected:
+                continue
+            seen, current = expected[key], task[key]
+            if key == "coassignee_ids":
+                same = isinstance(seen, list) and set(seen) == set(current)
+            else:
+                same = (seen if seen is not None else "") == (current if current is not None else "")
+            if not same:
+                changed.append(label)
+        if changed:
+            raise ConflictError(
+                "Поручение уже изменил другой пользователь (%s). Закройте форму, откройте поручение снова и повторите правку."
+                % ", ".join(changed)
+            )
+
     def update_task(
         self,
         user: Dict[str, Any],
@@ -2190,7 +2339,9 @@ class SQLiteTaskStore:
         action: Optional[str] = None,
         reason: str = "",
         new_date: str = "",
+        expected: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """expected: values the client saw when it opened the form; a mismatch means somebody saved first."""
         with self._lock:
             conn = self._connect()
             try:
@@ -2224,6 +2375,8 @@ class SQLiteTaskStore:
                     conn.commit()
                     return updated, notify_ev
 
+                if expected:
+                    self._check_expected(task, expected)
                 updated, edit_notify, mutated = self._handle_patch_locked(conn, user, task, from_state, patch)
                 if mutated:
                     conn.commit()
@@ -2947,7 +3100,7 @@ class SQLiteTaskStore:
                 stem = os.path.splitext(safe_name)[0]
                 clean_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip(" ._")
                 clean_stem = re.sub(r"\s+", " ", clean_stem)[:70].strip(" ._") or "file"
-                stored_name = f"{clean_stem}_{att_id[:6]}{ext}"
+                stored_name = f"{clean_stem}_{att_id}{ext}"
                 full_path = os.path.join(self.uploads_dir, stored_name)
                 os.makedirs(self.uploads_dir, exist_ok=True)
                 with open(full_path, "wb") as f:
@@ -3158,8 +3311,16 @@ class SQLiteTaskStore:
         raw_assignee = str(item.get("assignee") or "").strip()
         is_shared = self._is_shared_assignee_text(raw_assignee)
         matched, ambiguous = (None, False) if is_shared else self._match_user_by_text(conn, raw_assignee, users_cache=active_users)
+        own_dept_only = user["role"] == "dept_head"
+        foreign_lead = bool(matched and own_dept_only and matched["department_id"] != user["department_id"])
+        if foreign_lead:
+            matched = None
         assignee_id = int(matched["id"]) if matched else None
-        if item.get("department_id") is not None:
+        if own_dept_only:
+            if item.get("department_id") not in (None, user["department_id"]):
+                raise PermissionError("Начальник отдела может импортировать поручения только своего отдела")
+            dept_id = user["department_id"]
+        elif item.get("department_id") is not None:
             dept_id = int(item["department_id"])
         elif matched and matched.get("department_id") is not None:
             dept_id = int(matched["department_id"])
@@ -3177,7 +3338,11 @@ class SQLiteTaskStore:
                     "source_row": item.get("source_row"),
                     "role": "lead",
                     "raw": raw_assignee,
-                    "reason": "Однофамильцы (требуется ручной выбор)" if ambiguous else "Сотрудник не найден",
+                    "reason": (
+                        "Однофамильцы (требуется ручной выбор)" if ambiguous
+                        else "Сотрудник другого отдела" if foreign_lead
+                        else "Сотрудник не найден"
+                    ),
                 }
             )
 
@@ -3187,7 +3352,8 @@ class SQLiteTaskStore:
             if not co_clean:
                 continue
             co_match, co_amb = self._match_user_by_text(conn, co_clean, users_cache=active_users)
-            if co_match:
+            foreign_co = bool(co_match and own_dept_only and co_match["department_id"] != user["department_id"])
+            if co_match and not foreign_co:
                 cid = int(co_match["id"])
                 if cid != assignee_id and cid not in co_ids:
                     co_ids.append(cid)
@@ -3198,7 +3364,11 @@ class SQLiteTaskStore:
                         "source_row": item.get("source_row"),
                         "role": "coassignee",
                         "raw": co_clean,
-                        "reason": "Однофамильцы среди соисполнителей" if co_amb else "Соисполнитель не найден",
+                        "reason": (
+                            "Однофамильцы среди соисполнителей" if co_amb
+                            else "Соисполнитель из другого отдела" if foreign_co
+                            else "Соисполнитель не найден"
+                        ),
                     }
                 )
 
@@ -3320,6 +3490,11 @@ class SQLiteTaskStore:
                     dict(r) for r in conn.execute("SELECT * FROM users WHERE is_active = 1").fetchall()
                 ]
                 if plan_id is not None:
+                    plan_row = conn.execute("SELECT department_id FROM plans WHERE id = ?", (int(plan_id),)).fetchone()
+                    if not plan_row:
+                        raise ValueError("Указанный план не найден")
+                    if user["role"] == "dept_head" and plan_row["department_id"] != user["department_id"]:
+                        raise PermissionError("Начальник отдела может пополнять только план своего отдела")
                     existing_rows = conn.execute(
                         """SELECT id, title, date, assignee, assignee_id, department_id, project, completion_ref
                            FROM tasks WHERE is_personal = 0 AND archived = 0 AND plan_id = ?""",

@@ -125,8 +125,8 @@ class ServerRBACWorkflowTest(unittest.TestCase):
         self.emp_a, self.emp_a_tok = make_user("ivanov", "Иванов С.И.", "employee", self.dept_a_id, "PassEmpA1!")
         self.emp_b, self.emp_b_tok = make_user("sidorov", "Сидоров П.П.", "employee", self.dept_b_id, "PassEmpB1!")
         # Two Petrovs for ambiguous FIO test
-        self.petrov1, self.petrov1_tok = make_user("petrov1", "Петров А.А.", "employee", self.dept_a_id, "PassP1!")
-        make_user("petrov2", "Петров Б.Б.", "employee", self.dept_b_id, "PassP2!")
+        self.petrov1, self.petrov1_tok = make_user("petrov1", "Петров А.А.", "employee", self.dept_a_id, "PassPet1!")
+        make_user("petrov2", "Петров Б.Б.", "employee", self.dept_b_id, "PassPet2!")
 
     def tearDown(self) -> None:
         self.httpd.shutdown()
