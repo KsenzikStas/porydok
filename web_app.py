@@ -1087,6 +1087,29 @@ APP_JS = r"""(() => {
     }
   }
 
+  // Send only what the user changed, plus the values the form was opened with: the server
+  // answers 409 when somebody else has changed the same fields meanwhile.
+  function keepChangedTaskFields(f, payload, task) {
+    const expected = {};
+    for (const key of ['title', 'date', 'project', 'tag']) {
+      if (f[key].value === f[key].defaultValue) delete payload[key];
+      else expected[key] = task[key];
+    }
+    if ('assignee_id' in payload) {
+      const initial = Array.from(f.assignee_id.options).find((o) => o.defaultSelected);
+      const coChanged = Array.from(f.querySelectorAll('input[name="coassignee_id"]')).some((el) => el.checked !== el.defaultChecked);
+      if (f.assignee_id.value !== (initial ? initial.value : '')) {
+        expected.assignee_id = task.assignee_id;
+        expected.department_id = task.department_id;
+      } else {
+        for (const key of ['assignee_id', 'shared_scope', 'department_id']) delete payload[key];
+      }
+      if (coChanged || payload.shared_scope) expected.coassignee_ids = task.coassignee_ids || [];
+      else delete payload.coassignee_ids;
+    }
+    if (Object.keys(expected).length) payload.expected = expected;
+  }
+
   async function submitTaskModal(ev) {
     ev.preventDefault();
     const f = ev.target;
@@ -1118,6 +1141,10 @@ APP_JS = r"""(() => {
         const coChks = f.querySelectorAll('input[name="coassignee_id"]:checked');
         payload.coassignee_ids = Array.from(coChks).map((el) => Number(el.value)).filter((id) => id !== payload.assignee_id);
       }
+    }
+    if (isEdit) {
+      keepChangedTaskFields(f, payload, state.modal.task);
+      if (!payload.expected) { state.modal = null; render(); return; }
     }
     const btn = f.querySelector('button[type="submit"]');
     btn.disabled = true;
@@ -1204,6 +1231,23 @@ APP_JS = r"""(() => {
       render();
     } catch (err) {
       toast(err.message, 'error');
+    }
+  }
+
+  async function submitPasswordModal(ev) {
+    ev.preventDefault();
+    const f = ev.target;
+    if (f.new_password.value !== f.repeat_password.value) { toast('Новые пароли не совпадают', 'error'); return; }
+    const btn = f.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    try {
+      await api('/api/me/password', { method: 'POST', json: { old_password: f.old_password.value, new_password: f.new_password.value } });
+      state.modal = null;
+      render();
+      toast('Пароль изменён', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
     }
   }
 
@@ -2781,6 +2825,40 @@ APP_JS = r"""(() => {
       `;
     }
 
+    if (m.type === 'change_password') {
+      return `
+        <div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+          <div class="modal" style="max-width:420px;">
+            <div class="modal-header">
+              <h2 id="modalTitle" class="modal-title">Смена пароля</h2>
+              <button type="button" class="btn btn-ghost btn-icon btn-sm" data-action="close-modal" aria-label="Закрыть">${I.close}</button>
+            </div>
+            <form id="passwordModalForm">
+              <div class="modal-body">
+                <div class="field">
+                  <label class="field-label" for="pwOld">Текущий пароль *</label>
+                  <input id="pwOld" name="old_password" type="password" class="input" required autocomplete="current-password">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="pwNew">Новый пароль *</label>
+                  <input id="pwNew" name="new_password" type="password" class="input" required minlength="8" autocomplete="new-password">
+                  <span class="field-hint">Не менее 8 символов. Остальные входы под вашей учётной записью завершатся.</span>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="pwRepeat">Новый пароль ещё раз *</label>
+                  <input id="pwRepeat" name="repeat_password" type="password" class="input" required minlength="8" autocomplete="new-password">
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-action="close-modal">Отмена</button>
+                <button type="submit" class="btn btn-primary">Сменить пароль</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
     if (m.type === 'new_user' || m.type === 'edit_user') {
       const isEdit = m.type === 'edit_user';
       const u = m.user || {};
@@ -2818,7 +2896,7 @@ APP_JS = r"""(() => {
                 </div>
                 <div class="field">
                   <label class="field-label" for="uPassInput">${isEdit ? 'Новый пароль (оставьте пустым, чтобы не менять)' : 'Пароль *'}</label>
-                  <input id="uPassInput" name="password" type="password" class="input" ${isEdit ? '' : 'required'} placeholder="${isEdit ? 'Без изменений' : 'Задайте пароль'}">
+                  <input id="uPassInput" name="password" type="password" class="input" minlength="8" autocomplete="new-password" ${isEdit ? '' : 'required'} placeholder="${isEdit ? 'Без изменений' : 'Не менее 8 символов'}">
                 </div>
                 ${isEdit ? `
                   <label class="checkbox-row">
@@ -2971,6 +3049,7 @@ APP_JS = r"""(() => {
               <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-theme" title="${themeActionLabel()}" aria-label="${themeActionLabel()}">
                 ${themeToggleContent()}
               </button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="change-password" title="Сменить пароль" aria-label="Сменить пароль">${I.lock}</button>
               <button type="button" class="btn btn-ghost btn-sm" data-action="logout" title="Выйти из аккаунта">
                 ${I.logout}<span>Выйти</span>
               </button>
@@ -3226,6 +3305,8 @@ APP_JS = r"""(() => {
     if (deptModalForm) deptModalForm.addEventListener('submit', submitDeptModal);
 
     const userModalForm = document.getElementById('userModalForm');
+    const passwordModalForm = document.getElementById('passwordModalForm');
+    if (passwordModalForm) passwordModalForm.addEventListener('submit', submitPasswordModal);
     if (userModalForm) userModalForm.addEventListener('submit', submitUserModal);
 
     const clientUpdateForm = document.getElementById('clientUpdateForm');
@@ -3451,6 +3532,7 @@ APP_JS = r"""(() => {
     const act = target.dataset.action;
     if (act === 'toggle-theme') toggleTheme();
     else if (act === 'logout') handleLogout();
+    else if (act === 'change-password') { state.modal = { type: 'change_password' }; render(); }
     else if (act === 'previous-page' || act === 'next-page') {
       state.taskPage += act === 'next-page' ? 1 : -1;
       render();

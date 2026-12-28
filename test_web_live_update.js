@@ -169,3 +169,34 @@ action.then(()=> {
   assert.equal(view.tasks[0].review,true);
   console.log('Task counts, pagination and delayed PATCH checks passed');
 }).catch(error=>{console.error(error); process.exitCode = 1;});
+
+// The edit form sends only changed fields plus the values it was opened with.
+const keepStart = source.indexOf('  function keepChangedTaskFields(');
+const keepEnd = source.indexOf('  async function submitTaskModal(', keepStart);
+assert.ok(keepStart >= 0 && keepEnd > keepStart);
+const editBox = vm.createContext({});
+vm.runInContext(source.slice(keepStart, keepEnd), editBox);
+const field = (value, defaultValue = value) => ({ value, defaultValue });
+function editForm(changes = {}) {
+  return {
+    title: field('T'), date: field('2027-01-15'), project: field('P'), tag: field('G'),
+    assignee_id: { value: '5', options: [{ value: '' }, { value: '5', defaultSelected: true }, { value: '6' }] },
+    boxes: [{ checked: false, defaultChecked: false }],
+    querySelectorAll() { return this.boxes; },
+    ...changes,
+  };
+}
+const editTask = { title: 'T', date: '2027-01-15', project: 'P', tag: 'G', assignee_id: 5, department_id: 2, coassignee_ids: [] };
+function changedOnly(form, extra = {}) {
+  const payload = { title: form.title.value, date: form.date.value, project: 'P', tag: 'G', assignee_id: Number(form.assignee_id.value), coassignee_ids: [], ...extra };
+  editBox.keepChangedTaskFields(form, payload, editTask);
+  return JSON.parse(JSON.stringify(payload));
+}
+assert.deepEqual(changedOnly(editForm()), {});
+assert.deepEqual(changedOnly(editForm({ title: field('T2', 'T') })), { title: 'T2', expected: { title: 'T' } });
+const moved = editForm();
+moved.assignee_id.value = '6';
+assert.deepEqual(changedOnly(moved), { assignee_id: 6, expected: { assignee_id: 5, department_id: 2 } });
+assert.deepEqual(changedOnly(editForm({ boxes: [{ checked: true, defaultChecked: false }] }), { coassignee_ids: [7] }),
+  { coassignee_ids: [7], expected: { coassignee_ids: [] } });
+console.log('Edit form changed-fields checks passed');

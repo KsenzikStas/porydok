@@ -18,8 +18,8 @@ def digest(path):
 def prepare():
     # Only the verified 7.4 pilot pair, never a floating branch or latest build.
     for arch, aid, expected in (
-        ("x64", 17773665775, "cd6735237a4cac035fcca28382ffed6a83ebd5117182bbfd80738046ac80edfc"),
-        ("x86", 17773129876, "74b7f0482679faf056934044a511fe943c32dce781767c6f9d9d72b526ffb4a4"),
+        ("x64", 18036232869, "aaa84140acdb2716e06378489dd970af36a0d853065fbcd6b97815e3f83643db"),
+        ("x86", 18036822570, "eca2ed1fb7513db375e8ff5a5332c64469886825cc2329346ce4d51b0ac6c15f"),
     ):
         dest = Path("dist") / arch
         dest.mkdir(parents=True, exist_ok=True)
@@ -51,7 +51,7 @@ def verify():
         smoke = root / "installed"
         smoke.mkdir()
         for role, config, key in (("Server","server_config.json","host"), ("Client","widget_config.json","server_url")):
-            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r2.exe").resolve()
+            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r3.exe").resolve()
             target = root / ("Проверка " + role)
             exe = target / ("Poryadok" + role + ".exe")
             args = ["/DIR=" + str(target), "/TASKS=desktopicon,!autostart"]
@@ -81,6 +81,7 @@ def verify():
                 fixture.write_bytes(b"synthetic-data-marker")
                 names = (["server_tasks.db-wal","server_tasks.db-shm","server_tasks.db-journal",
                           "server_tasks.json","initial_admin_password.txt","server_uploads/Отчёт_f01abc.pdf",
+                          "server_uploads/Отчёт_0f8fad5b-d9cb-469f-a165-70867728950e.pdf",
                           "client_updates/manifest.json","client_updates/PoryadokClient_x64_" + "a"*64 + ".exe",
                           "server_backups/pre_plan_replace_1234abcd.zip"]
                          if role == "Server" else ["tasks_cache.json.tmp","widget_config.json.tmp","client_error.log"])
