@@ -5567,6 +5567,7 @@ def start_client(root, cfg, event=None):
     if cfg.get("user_login", "").strip() and cfg.get("session_token", "").strip():
         open_widget()
     else:
+        root.withdraw()  # Closing a half-built form would end in an error box; the form shows itself when ready.
         root.title(APP_NAME)
         if os.path.exists(ICON_FILE):
             try:

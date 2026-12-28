@@ -277,5 +277,23 @@ class AuditServerTest(unittest.TestCase):
                 self.assertIn("не найден", data["detail"])
 
 
+class LoginWindowTest(unittest.TestCase):
+    def test_login_window_is_hidden_until_the_form_is_ready(self):
+        import tkinter as tk
+        import widget_client
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        try:
+            states = []
+            with patch.object(widget_client, "apply_win11_dark_titlebar", lambda win, dark: states.append(win.state())):
+                widget_client.start_client(root, dict(widget_client.DEFAULT_CONFIG))
+            self.assertEqual(states, ["withdrawn"])
+            self.assertEqual(root.state(), "normal")
+        finally:
+            root.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()
