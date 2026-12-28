@@ -18,8 +18,8 @@ def digest(path):
 def prepare():
     # Only the verified 7.4 pilot pair, never a floating branch or latest build.
     for arch, aid, expected in (
-        ("x64", 18027844666, "323406554601c6a2a39e81075e86db5fafa186b7e067510fa4b4143b12a6d273"),
-        ("x86", 18030110846, "53df2128386d50166a2e0942e8793f4fc8e12e133858af25045b6b95fc70116b"),
+        ("x64", 18036232869, "aaa84140acdb2716e06378489dd970af36a0d853065fbcd6b97815e3f83643db"),
+        ("x86", 18036822570, "eca2ed1fb7513db375e8ff5a5332c64469886825cc2329346ce4d51b0ac6c15f"),
     ):
         dest = Path("dist") / arch
         dest.mkdir(parents=True, exist_ok=True)
