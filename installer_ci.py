@@ -51,7 +51,7 @@ def verify():
         smoke = root / "installed"
         smoke.mkdir()
         for role, config, key in (("Server","server_config.json","host"), ("Client","widget_config.json","server_url")):
-            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r3.exe").resolve()
+            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r4.exe").resolve()
             target = root / ("Проверка " + role)
             exe = target / ("Poryadok" + role + ".exe")
             args = ["/DIR=" + str(target), "/TASKS=desktopicon,!autostart"]

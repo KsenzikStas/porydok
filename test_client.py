@@ -143,6 +143,51 @@ class ClientTest(unittest.TestCase):
             self.root.update()
             time.sleep(.005)
 
+    def _screen(self, win, scale):
+        client._dpi_scale.return_value = scale
+        win._dpi_at = 0
+        client.follow_dpi(win)
+        self.root.update()
+
+    def test_window_and_fonts_follow_screen_scale(self):
+        root, app = self.root, self.app
+        px = lambda: int(root.tk.call("font", "configure", "{Segoe UI} 12 bold", "-size"))
+        with patch.object(client, "_dpi_scale", return_value=1.0), \
+                patch.object(client, "_mouse_down", return_value=False):
+            self._screen(root, 1.0)
+            root.geometry("460x540")
+            root.update()
+            self.assertEqual(px(), -16)
+            cards = {key: card for key, (_, card) in app.cards.items()}
+            with patch.object(client, "_mouse_down", return_value=True):
+                self._screen(root, 1.5)
+                # Destroying the cards would cancel the drag.
+                self.assertTrue(cards and all(card.winfo_exists() for card in cards.values()))
+            self.pump(lambda: not any(card.winfo_exists() for card in cards.values()))
+            self.assertEqual((px(), app.dpi_scale, root.winfo_width()), (-24, 1.5, 690))
+            self._screen(root, 1.0)
+            self.assertEqual((px(), root.winfo_width(), root.winfo_height()), (-16, 460, 540))
+            # Windows cancels a drag and puts the former size back before the scale changes again.
+            self._screen(root, 1.5)
+            root.geometry("460x540")
+            root.update()
+            self._screen(root, 1.0)
+            self.assertEqual((root.winfo_width(), root.winfo_height()), (460, 540))
+
+    def test_dialog_has_one_size_per_screen_scale(self):
+        with patch.object(client, "_dpi_scale", return_value=1.0):
+            self._screen(self.root, 1.0)
+            dlg = client.AddTaskDialog(self.root, client.datetime.date.today(), "t", ["План"])
+            self.root.update()
+            sizes = []
+            for scale in (1.0, 1.5, 1.0, 1.5):
+                self._screen(dlg, scale)
+                sizes.append((dlg.winfo_width(), dlg.winfo_height()))
+                self.assertEqual(dlg.minsize(), dlg.maxsize())
+            self.assertEqual(sizes[:2], sizes[2:])
+            self.assertGreater(sizes[1][0], sizes[0][0])
+            dlg.destroy()
+
     def test_large_compact_list_paginates_and_searches_all_tasks(self):
         app = self.app
         tasks = [dict(id=str(n), title=f"Large list task {n}", date="2026-12-15", done=False)
@@ -621,7 +666,8 @@ class ClientTest(unittest.TestCase):
             theme="dark",
         )
         self.root.update()
-        self.assertEqual(tuple(bool(x) for x in dlg.resizable()), (False, False))
+        self.assertEqual(dlg.minsize(), (560, 680))
+        self.assertEqual(dlg.maxsize(), (560, 680))
         self.assertEqual(dlg.submit_ref_btn.cget("text"), "Отправить")
         # Bottom composer bar and send button must stay inside visible dialog height
         dlg_h = dlg.winfo_height()
