@@ -648,6 +648,135 @@ def _dpi_scale(root: Optional[tk.Misc] = None) -> float:
     return 1.0
 
 
+# Tk 8.6 keeps the scale of the screen it started on. The names below are exactly how Tkinter spells
+# font=("Segoe UI", 12, "bold"), and Tk looks a font up by name first, so every such font follows its screen.
+_FONT_NAMES = {
+    "{Segoe UI} %d%s" % (size, " bold" if bold else ""): (size, "bold" if bold else "normal")
+    for size in (8, 9, 10, 11, 12, 13, 14, 16, 18) for bold in (False, True)
+}
+_SYSTEM_FONTS = ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont")
+
+
+def _font_px(size: int, scale: float) -> int:
+    return -round(size * scale * 96 / 72)  # Negative means pixels in Tk.
+
+
+def set_font_scale(root, scale: float):
+    """Sizes all fonts of the application for a screen; existing widgets redraw themselves."""
+    call = root.tk.call
+    known = set(root.tk.splitlist(call("font", "names")))
+    for name, (size, weight) in _FONT_NAMES.items():
+        call("font", "configure" if name in known else "create", name,
+             "-family", "Segoe UI", "-size", _font_px(size, scale), "-weight", weight)
+    if not hasattr(root, "_system_fonts"):
+        start = float(call("tk", "scaling"))  # Pixels per point.
+        root._system_fonts = {}
+        for name in _SYSTEM_FONTS:
+            size = int(call("font", "configure", name, "-size"))
+            root._system_fonts[name] = abs(size) if size < 0 else size * start
+        root._system_scale = start * 72 / 96
+    for name, px in root._system_fonts.items():
+        call("font", "configure", name, "-size", -round(px * scale / root._system_scale))
+    root._font_scale = scale
+
+
+def scale_dialog(win, scale: float):
+    """Fits one dialog to its screen when that differs from the screen of the main window."""
+    own = abs(scale - win._root()._font_scale) > .01
+
+    def visit(w):
+        try:
+            name = str(w.cget("font"))
+        except tk.TclError:
+            name = ""
+        if name not in _FONT_NAMES:
+            name = getattr(w, "_font_name", "")
+        if name:
+            w._font_name = name
+            size, weight = _FONT_NAMES[name]
+            w.configure(font=("Segoe UI", _font_px(size, scale), weight) if own else name)
+        for child in w.winfo_children():
+            if not isinstance(child, tk.Toplevel):
+                visit(child)
+    visit(win)
+    if hasattr(win, "_fixed_size"):
+        _lock_size(win)
+
+
+def _mouse_down() -> bool:
+    return sys.platform == "win32" and any(ctypes.windll.user32.GetAsyncKeyState(key) & 0x8000 for key in (1, 2))
+
+
+def follow_dpi(win):
+    """Rescales a window as soon as it gets to a screen with another scale."""
+    if not win.winfo_exists() or not hasattr(win._root(), "_font_scale"):
+        return
+    scale = _dpi_scale(win)
+    if abs(scale - getattr(win, "_dpi", win._root()._font_scale)) <= .01:
+        return
+    # The new size can move the window back over the border; at most one change a second keeps it from flickering.
+    wait = getattr(win, "_dpi_at", 0) + 1 - time.monotonic()
+    if wait > 0:
+        if not getattr(win, "_dpi_job", None):
+            def later():
+                win._dpi_job = None
+                follow_dpi(win)
+            win._dpi_job = win.after(int(wait * 1000) + 1, later)
+        return
+    win._dpi, win._dpi_at = scale, time.monotonic()
+    (getattr(win, "_on_dpi", None) or (lambda value: scale_dialog(win, value)))(scale)
+
+
+def track_dpi(root):
+    def configured(event):
+        if isinstance(event.widget, (tk.Tk, tk.Toplevel)) and not event.widget.wm_overrideredirect():
+            follow_dpi(event.widget)
+
+    def mapped(event):
+        if hasattr(event.widget, "_fixed_size"):
+            _maximize_box(event.widget, False)
+            _lock_size(event.widget)
+    for name in ("Tk", "Toplevel"):
+        root.bind_class(name, "<Configure>", configured)
+        root.bind_class(name, "<Map>", mapped)
+
+
+def fixed_size(win, size: str = ""):
+    """Use instead of resizable(False, False): with that, Tk 8.6 adds the difference between the frames
+    of two screens to the window on every move, and a dragged window grows. Equal limits do not grow."""
+    win._fixed_size = size
+    win._free_size = win.maxsize()
+    if size:
+        win.geometry(size)
+
+
+def free_size(win):
+    if hasattr(win, "_fixed_size"):
+        del win._fixed_size
+        win.minsize(1, 1)
+        win.maxsize(*win._free_size)
+        _maximize_box(win, True)
+
+
+def _lock_size(win):
+    win.update_idletasks()
+    if win._fixed_size:
+        w, h = map(int, win._fixed_size.split("x"))
+    else:
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    win.minsize(w, h)
+    win.maxsize(w, h)
+    win.geometry(f"{w}x{h}")
+
+
+def _maximize_box(win, on: bool):
+    if sys.platform != "win32":
+        return
+    user32, hwnd = ctypes.windll.user32, ctypes.c_void_p(_get_top_hwnd(win))
+    style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE; 0x10000 is WS_MAXIMIZEBOX
+    user32.SetWindowLongW(hwnd, -16, style | 0x10000 if on else style & ~0x10000)
+
+
 def apply_win_window_icon(root: tk.Tk, ico_path: str):
     """Задаёт нативные ICON_BIG (панель задач) и ICON_SMALL (заголовок) в точном DPI-размере."""
     if sys.platform != "win32" or not ico_path or not os.path.exists(ico_path):
@@ -1175,7 +1304,7 @@ class LoginSettingsDialog(tk.Toplevel):
         super().__init__(parent)
         self.result: Optional[Dict[str, Any]] = None
         self.title("Настройки подключения")
-        self.resizable(False, False)
+        fixed_size(self)
         self.attributes("-topmost", True)
         self.grab_set()
         _populate_login_form(self, cfg, lambda res: setattr(self, "result", res))
@@ -1223,7 +1352,7 @@ class AddTaskDialog(tk.Toplevel):
         }
         self.title("Новая задача")
         self.configure(bg=surf)
-        self.resizable(False, False)
+        fixed_size(self)
         self.attributes("-topmost", True)
         apply_win11_dark_titlebar(self, theme == "dark")
         self.grab_set()
@@ -1450,8 +1579,7 @@ class TaskQuestionsDialog(tk.Toplevel):
         self._cooldown_job = None
 
         self.title("Задача: вложения и обсуждение")
-        self.geometry("560x680")
-        self.resizable(False, False)
+        fixed_size(self, "560x680")
         self.configure(bg=surf)
         self.attributes("-topmost", True)
         apply_win11_dark_titlebar(self, theme == "dark")
@@ -1741,6 +1869,8 @@ class TaskQuestionsDialog(tk.Toplevel):
 
         for area in (self.action_bar, self.att_list, self.scroll.inner):
             theme_controls(area, p, self.accent)
+        if hasattr(self, "_dpi"):
+            scale_dialog(self, self._dpi)  # The rows above were just built for the screen of the main window.
         self.scroll.update_idletasks()
         self.scroll.canvas.yview_moveto(1.0)
 
@@ -2597,6 +2727,11 @@ class DesktopTaskWidget:
         self.density: str = cfg.get("density") if cfg.get("density") in DENSITIES else "comfortable"
         self.pal: Dict[str, Any] = THEMES[self.theme]
         self.dpi_scale: float = _dpi_scale(root)
+        set_font_scale(root, self.dpi_scale)
+        track_dpi(root)
+        root._dpi, root._on_dpi = self.dpi_scale, self._rescale
+        self._size = self._arrival = None
+        self._scale_sizes: Dict[Tuple[bool, float], Tuple[int, int]] = {}
         self.icons = {k: glyph(k, self.pal["muted"], self.pal["bg"], scale=self.dpi_scale) for k in ("tasks", "calendar", "table", "search", "pin", "dots", "chat", "alpha")}
         self.accent = system_color(cfg)
         self.ink = contrast(self.accent)
@@ -2688,6 +2823,7 @@ class DesktopTaskWidget:
 
     def _close_session_ui(self):
         self.closing = True
+        self.root._on_dpi = None
         for handle in list(self._after_ids):
             self._cancel_after(handle)
         for sequence in ("<Configure>", "<Control-MouseWheel>", "<F6>", "<Control-f>", "<F10>"):
@@ -3051,8 +3187,8 @@ class DesktopTaskWidget:
 
     def _restore_geometry(self):
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        minimum = min(sw-24, 720 if self.wide else 440)
-        self.root.minsize(minimum, min(520, sh-95))
+        minimum, min_h = self._min_size()
+        self.root.minsize(minimum, min_h)
         w, h, x, y = self.cfg.get("table_rect" if self.wide else "widget_rect",
                                  [1100 if self.wide else 472, 860, 55, 40])
         w, h = max(minimum, min(w, sw-24)), max(420, min(h, sh-95))
@@ -3061,18 +3197,69 @@ class DesktopTaskWidget:
 
     def _resize_window(self, event):
         if event.widget is self.root:
+            follow_dpi(self.root)
+            if self.root.state() == "normal":
+                self._size = (self.wide, self.root.winfo_width(), self.root.winfo_height())
             if self.geom_job:
                 self._cancel_after(self.geom_job)
             self.geom_job = self._after(500, self._remember_geometry)
 
+    def _rescale(self, scale):
+        old, self.dpi_scale = self.dpi_scale, scale
+        set_font_scale(self.root, scale)
+        self.fab._size = round(48 * scale)
+        if _mouse_down():
+            self._apply_theme(initial=True)
+            self._after(50, self._rebuild_after_drag)
+        else:
+            self._apply_theme()
+        for win in self._open_windows():
+            scale_dialog(win, _dpi_scale(win))
+        arrival, self._arrival = self._arrival, None
+        if self.root.state() != "normal" or not self._size or self._size[0] != self.wide:
+            return
+        _, w, h = self._size  # Still the size on the previous screen.
+
+        def same(size):  # The frames of the screens differ by a few pixels.
+            return size and abs(w - size[0]) < 24 and abs(h - size[1]) < 24
+        back = self._scale_sizes.get((self.wide, scale))
+        if same(arrival):  # Not resized by the user on that screen.
+            self._scale_sizes[self.wide, old] = arrival
+            w, h = back or (round(w * scale / old), round(h * scale / old))
+        elif same(back):  # Windows cancelled the drag and has already restored the size.
+            w, h = back
+        else:
+            self._scale_sizes[self.wide, old] = w, h
+            w, h = round(w * scale / old), round(h * scale / old)
+        min_w, min_h = self._min_size()
+        self.root.minsize(min_w, min_h)
+        w = max(min_w, min(w, self.root.winfo_screenwidth() - 24))
+        h = max(min_h, min(h, self.root.winfo_screenheight() - 95))
+        self._arrival = w, h
+        self.root.geometry(f"{w}x{h}")
+
+    def _rebuild_after_drag(self):
+        # Destroying the task cards makes Windows cancel a drag in progress, so they wait for the button.
+        if _mouse_down():
+            self._after(50, self._rebuild_after_drag)
+        else:
+            self._apply_theme()
+
+    def _open_windows(self):
+        found, queue_ = [], [self.root]
+        while queue_:
+            for child in queue_.pop().winfo_children():
+                queue_.append(child)
+                if isinstance(child, tk.Toplevel) and not child.wm_overrideredirect():
+                    found.append(child)
+        return found
+
+    def _min_size(self):
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        return min(sw-24, 720 if self.wide else 440), min(520, sh-95)
+
     def _remember_geometry(self):
         w = self.root
-        if sys.platform == "win32" and w.state() == "normal":
-            scale = _dpi_scale(w)
-            if abs(scale - self.dpi_scale) > .01:
-                self.dpi_scale = scale
-                self.fab._size = round(48 * scale)
-                self._apply_theme()
         if w.state() == "normal" and w.winfo_width() > 100:
             self.cfg["table_rect" if self.wide else "widget_rect"] = [
                 w.winfo_width(), w.winfo_height(), w.winfo_x(), w.winfo_y()]
@@ -3158,7 +3345,8 @@ class DesktopTaskWidget:
         self.icons = {k: glyph(k, muted, bg if k in ("search", "pin", "dots", "alpha") else surf, scale=self.dpi_scale)
                       for k in ("tasks", "calendar", "table", "search", "pin", "dots", "chat", "alpha")}
         self.icons_active = {k: glyph(k, readable_accent(self.accent, surf), surf, scale=self.dpi_scale) for k in self.nav_keys}
-        self.rings.clear()
+        if not initial:
+            self.rings.clear()  # Otherwise the cards stay for now and still show these images.
 
         # Update hamburger icon color (anti-aliased at native DPI)
         self.menu_icon = glyph("menu", p["icon"], bg, scale=self.dpi_scale)
@@ -3273,7 +3461,7 @@ class DesktopTaskWidget:
         win = tk.Toplevel(self.root, bg=surf)
         win.title("Внешний вид")
         win.transient(self.root)
-        win.resizable(False, False)
+        fixed_size(win)
         apply_win11_dark_titlebar(win, self.theme == "dark")
         self._modal_open = True
         form = tk.Frame(win, bg=surf, padx=20, pady=16)
@@ -3746,7 +3934,7 @@ class DesktopTaskWidget:
         surf, alt, brd, ink, muted = p["surface"], p["surface_alt"], p["border"], p["ink"], p["muted"]
         win = tk.Toplevel(self.root, bg=surf)
         win.title("Импорт плана из Word (.docx)")
-        win.resizable(False, False)
+        fixed_size(win)
         win.transient(self.root)
         apply_win11_dark_titlebar(win, self.theme == "dark")
         win.grab_set()
@@ -4269,7 +4457,7 @@ class DesktopTaskWidget:
         surf, alt, brd, ink, muted = p["surface"], p["surface_alt"], p["border"], p["ink"], p["muted"]
         win = tk.Toplevel(self.root, bg=surf)
         win.title("Экспорт отчёта")
-        win.resizable(False, False)
+        fixed_size(win)
         win.transient(self.root)
         apply_win11_dark_titlebar(win, self.theme == "dark")
         win.grab_set()
@@ -4718,7 +4906,7 @@ class DesktopTaskWidget:
         parent_win = self.open_q_dialog if (self.open_q_dialog is not None and self.open_q_dialog.winfo_exists()) else self.root
         win = tk.Toplevel(parent_win, bg=surf)
         win.title("Реквизит выполнения")
-        win.resizable(False, False)
+        fixed_size(win)
         win.transient(parent_win)
         win.attributes("-topmost", True)
         apply_win11_dark_titlebar(win, self.theme == "dark")
@@ -4878,7 +5066,7 @@ class DesktopTaskWidget:
         p = self.pal
         win = tk.Toplevel(parent_win, bg=p["surface"])
         win.title("Назначить / переназначить исполнителя")
-        win.resizable(False, False)
+        fixed_size(win)
         win.transient(parent_win)
         win.attributes("-topmost", True)
         win.grab_set()
@@ -4904,7 +5092,7 @@ class DesktopTaskWidget:
         p = self.pal
         win = tk.Toplevel(self.root, bg=p["surface"])
         win.title("Запрос переноса срока")
-        win.resizable(False, False)
+        fixed_size(win)
         win.transient(self.root)
         win.grab_set()
         wrap = tk.Frame(win, bg=p["surface"], padx=16, pady=14)
@@ -5537,8 +5725,7 @@ def start_client(root, cfg, event=None):
             root.unbind("<Return>")
             for child in root.winfo_children():
                 child.destroy()
-            root.resizable(True, True)
-        root.resizable(True, True)
+        free_size(root)
         root.app = DesktopTaskWidget(root, cfg, load_cached_tasks=False)
         root.after_idle(root.app.show_window)
 
@@ -5574,9 +5761,11 @@ def start_client(root, cfg, event=None):
                 root.iconbitmap(ICON_FILE)
             except Exception:
                 pass
+        set_font_scale(root, _dpi_scale(root))
+        track_dpi(root)
         root.minsize(1, 1)
         root.geometry("")
-        root.resizable(False, False)
+        fixed_size(root)
         _populate_login_form(root, cfg, open_widget)
 
 

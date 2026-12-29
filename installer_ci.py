@@ -18,8 +18,8 @@ def digest(path):
 def prepare():
     # Only the verified 7.4 pilot pair, never a floating branch or latest build.
     for arch, aid, expected in (
-        ("x64", 18036232869, "aaa84140acdb2716e06378489dd970af36a0d853065fbcd6b97815e3f83643db"),
-        ("x86", 18036822570, "eca2ed1fb7513db375e8ff5a5332c64469886825cc2329346ce4d51b0ac6c15f"),
+        ("x64", 18122033785, "771da98798ac2a45ccc891595ec637dec388edc81911a8a166639266d7a5f2aa"),
+        ("x86", 18122711947, "7b37ff44fd6f979db8b5a30170cdb6b1fd610d443474268f3afc87ab9432f8bb"),
     ):
         dest = Path("dist") / arch
         dest.mkdir(parents=True, exist_ok=True)
@@ -51,7 +51,7 @@ def verify():
         smoke = root / "installed"
         smoke.mkdir()
         for role, config, key in (("Server","server_config.json","host"), ("Client","widget_config.json","server_url")):
-            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r3.exe").resolve()
+            setup = Path(f"dist/setup/Poryadok{role}Setup-7.4.0-r4.exe").resolve()
             target = root / ("Проверка " + role)
             exe = target / ("Poryadok" + role + ".exe")
             args = ["/DIR=" + str(target), "/TASKS=desktopicon,!autostart"]
